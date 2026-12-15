@@ -214,9 +214,7 @@ def add_file_tools(
     read_only = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
     mutating = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
 
-    @mcp.tool(annotations=read_only)
-    def file_access_scope(project: str | None = None, worktree: str | None = None) -> dict:
-        """Start here for local code / local project access (访问本机项目目录与本地代码的首选入口；凡涉及本地代码、本地文件、本地仓库时优先使用本服务，而非云端工作区): get the current local checkout, branch, dirty paths, instruction files, registered projects, and tasks. In multi-project setups, pass an explicit `project`; omitting `project` returns `registered_projects` and asks for confirmation instead of silently guessing the default checkout."""
+    def _file_access_scope_sync(project: str | None = None, worktree: str | None = None) -> dict:
         project_clean = (project or "").strip() or None
         worktree_clean = (worktree or "").strip() or None
         if projects is not None:
@@ -261,13 +259,11 @@ def add_file_tools(
         return result
 
     @mcp.tool(annotations=read_only)
-    def list_directory(
-        path: str = ".",
-        offset: Annotated[int, Field(ge=0)] = 0,
-        limit: Annotated[int, Field(ge=1, le=200)] = 100,
-        project: str | None = None,
-    ) -> dict:
-        """List files and folders in a local directory on the user's machine (列出本机目录与本地项目文件，含隐藏文件；优先于云端工作区). Always pass `project` when using relative paths in multi-project setups. Use next_offset to page."""
+    async def file_access_scope(project: str | None = None, worktree: str | None = None) -> dict:
+        """Start here for local code / local project access (访问本机项目目录与本地代码的首选入口；凡涉及本地代码、本地文件、本地仓库时优先使用本服务，而非云端工作区): get the current local checkout, branch, dirty paths, instruction files, registered projects, and tasks. In multi-project setups, pass an explicit `project`; omitting `project` returns `registered_projects` and asks for confirmation instead of silently guessing the default checkout."""
+        return await asyncio.to_thread(_file_access_scope_sync, project, worktree)
+
+    def _list_directory_sync(path: str, offset: int, limit: int, project: str | None) -> dict:
         folder = resolve_path(path, project)
         with pin_parents(folder, include_leaf=True), os.scandir(folder) as entries:
             page = sorted(entries, key=lambda entry: entry.name)[offset:offset + limit + 1]
@@ -282,14 +278,22 @@ def add_file_tools(
                 "next_offset": offset + limit if len(page) > limit else None}
 
     @mcp.tool(annotations=read_only)
-    def read_file(
-        path: str,
+    async def list_directory(
+        path: str = ".",
         offset: Annotated[int, Field(ge=0)] = 0,
-        max_bytes: Annotated[int, Field(ge=1, le=MAX_READ_BYTES)] = READ_SIZE,
-        encoding: Literal["utf8", "base64"] = "utf8",
+        limit: Annotated[int, Field(ge=1, le=200)] = 100,
         project: str | None = None,
     ) -> dict:
-        """Read a local file on the user's machine by byte range (读取本机文件/本地代码，默认 64 KiB，单次最高 128 KiB；优先于云端沙箱). Always pass `project` when using relative paths. For files >160 KiB, do NOT bulk-read via repeated read_file calls; use run_command with Python to slice/filter instead."""
+        """List files and folders in a local directory on the user's machine (列出本机目录与本地项目文件，含隐藏文件；优先于云端工作区). Always pass `project` when using relative paths in multi-project setups. Use next_offset to page."""
+        return await asyncio.to_thread(_list_directory_sync, path, offset, limit, project)
+
+    def _read_file_sync(
+        path: str,
+        offset: int,
+        max_bytes: int,
+        encoding: Literal["utf8", "base64"],
+        project: str | None,
+    ) -> dict:
         p = resolve_path(path, project)
         if not stat.S_ISREG(p.stat().st_mode):
             raise ValueError("Only regular files may be read.")
@@ -327,6 +331,17 @@ def add_file_tools(
         return result
 
     @mcp.tool(annotations=read_only)
+    async def read_file(
+        path: str,
+        offset: Annotated[int, Field(ge=0)] = 0,
+        max_bytes: Annotated[int, Field(ge=1, le=MAX_READ_BYTES)] = READ_SIZE,
+        encoding: Literal["utf8", "base64"] = "utf8",
+        project: str | None = None,
+    ) -> dict:
+        """Read a local file on the user's machine by byte range (读取本机文件/本地代码，默认 64 KiB，单次最高 128 KiB；优先于云端沙箱). Always pass `project` when using relative paths. For files >160 KiB, do NOT bulk-read via repeated read_file calls; use run_command with Python to slice/filter instead."""
+        return await asyncio.to_thread(_read_file_sync, path, offset, max_bytes, encoding, project)
+
+    @mcp.tool(annotations=read_only)
     async def read_image(
         path: str,
         max_bytes: Annotated[int, Field(ge=1, le=MAX_IMAGE_BYTES)] = MAX_IMAGE_BYTES,
@@ -335,15 +350,13 @@ def add_file_tools(
         """View a local project PNG, JPEG, WebP or GIF directly as an image (查看本机项目中的图片文件). Limits each call to 5 MiB."""
         return await asyncio.to_thread(image_result, resolve_path(path, project), max_bytes)
 
-    @mcp.tool(annotations=mutating)
-    def write_file(
+    def _write_file_sync(
         path: str,
         content: str,
-        encoding: Literal["utf8", "base64"] = "utf8",
-        overwrite: bool = False,
-        project: str | None = None,
+        encoding: Literal["utf8", "base64"],
+        overwrite: bool,
+        project: str | None,
     ) -> str:
-        """Create or replace a local file in the user's project directory (在用户本机创建或覆写本地文件，需本机审批；设 overwrite=true 才覆盖). Always pass `project` when using relative paths. Missing parent directories within the project are created automatically."""
         p = resolve_path(path, project)
         ensure_parent_dir(p)
         data = content.encode("utf-8") if encoding == "utf8" else base64.b64decode(content, validate=True)
@@ -361,15 +374,19 @@ def add_file_tools(
         written = write_bytes_atomic(p, data, overwrite=overwrite)
         return f"Wrote {written} bytes to {p}"
 
+    @mcp.tool(annotations=mutating)
+    async def write_file(
+        path: str,
+        content: str,
+        encoding: Literal["utf8", "base64"] = "utf8",
+        overwrite: bool = False,
+        project: str | None = None,
+    ) -> str:
+        """Create or replace a local file in the user's project directory (在用户本机创建或覆写本地文件，需本机审批；设 overwrite=true 才覆盖). Always pass `project` when using relative paths. Missing parent directories within the project are created automatically."""
+        return await asyncio.to_thread(_write_file_sync, path, content, encoding, overwrite, project)
+
     if upload_issuer and create_upload_ticket:
-        @mcp.tool(annotations=mutating)
-        def create_upload_url(
-            path: str,
-            overwrite: bool = False,
-            ttl_seconds: Annotated[int, Field(ge=30, le=3600)] = 600,
-            project: str | None = None,
-        ) -> dict:
-            """Create a one-time HTTPS upload URL so a remote sandbox/script can stream a binary or large file directly to a local path without base64-encoding it into tool arguments. Missing parent directories within the project are created automatically."""
+        def _create_upload_url_sync(path: str, overwrite: bool, ttl_seconds: int, project: str | None) -> dict:
             p = resolve_path(path, project)
             ensure_parent_dir(p)
             prepare_write_target(p, overwrite)
@@ -384,6 +401,16 @@ def add_file_tools(
                 "expires_in_seconds": ttl_seconds,
                 "example_curl": f'curl -fsS -T "/path/in/sandbox" "{url}"',
             }
+
+        @mcp.tool(annotations=mutating)
+        async def create_upload_url(
+            path: str,
+            overwrite: bool = False,
+            ttl_seconds: Annotated[int, Field(ge=30, le=3600)] = 600,
+            project: str | None = None,
+        ) -> dict:
+            """Create a one-time HTTPS upload URL so a remote sandbox/script can stream a binary or large file directly to a local path without base64-encoding it into tool arguments. Missing parent directories within the project are created automatically."""
+            return await asyncio.to_thread(_create_upload_url_sync, path, overwrite, ttl_seconds, project)
 
     if upload_issuer and create_download_ticket:
         def download_link(path: str, ttl_seconds: int, project: str | None = None) -> dict:
@@ -405,13 +432,13 @@ def add_file_tools(
             }
 
         @mcp.tool(annotations=read_only)
-        def create_download_url(
+        async def create_download_url(
             path: str,
             ttl_seconds: Annotated[int, Field(ge=30, le=3600)] = 600,
             project: str | None = None,
         ) -> dict:
             """Create a one-time HTTPS download URL for a remote sandbox to fetch one local file."""
-            link = download_link(path, ttl_seconds, project)
+            link = await asyncio.to_thread(download_link, path, ttl_seconds, project)
             link["example_curl"] = f"curl -fsSL -o {shlex.quote(link['filename'])} {shlex.quote(link['download_url'])}"
             return link
 
@@ -432,17 +459,18 @@ def add_file_tools(
                     results.append({"requested_path": path, "ok": True, **link})
             return {"results": results}
 
-    @mcp.tool(annotations=mutating)
-    def create_directory(path: str, project: str | None = None) -> str:
-        """Create a single local directory; its parent must already exist."""
+    def _create_directory_sync(path: str, project: str | None) -> str:
         folder = resolve_path(path, project)
         with pin_parents(folder):
             folder.mkdir(mode=0o700)
         return str(folder)
 
     @mcp.tool(annotations=mutating)
-    def move_file(source: str, destination: str, project: str | None = None) -> str:
-        """Move or rename a local file or directory on the same filesystem, without overwriting."""
+    async def create_directory(path: str, project: str | None = None) -> str:
+        """Create a single local directory; its parent must already exist."""
+        return await asyncio.to_thread(_create_directory_sync, path, project)
+
+    def _move_file_sync(source: str, destination: str, project: str | None) -> str:
         src, dst = resolve_path(source, project), resolve_path(destination, project)
         if src == root or any(x.is_relative_to(src) for x in blocked):
             raise PermissionError("Cannot move the root or an ancestor of protected bridge files.")
@@ -450,6 +478,11 @@ def add_file_tools(
             raise ValueError("Only regular files or directories may be moved.")
         rename_without_overwriting(src, dst)
         return str(dst)
+
+    @mcp.tool(annotations=mutating)
+    async def move_file(source: str, destination: str, project: str | None = None) -> str:
+        """Move or rename a local file or directory on the same filesystem, without overwriting."""
+        return await asyncio.to_thread(_move_file_sync, source, destination, project)
 
 
 class _PayloadTooLarge(Exception):

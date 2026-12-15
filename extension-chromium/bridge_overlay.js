@@ -395,6 +395,32 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
 
   let routeWatchTimer = null;
   let lastSilentSig = "";
+  let lastProjectsSig = "";
+
+  function addBoundedSet(set, val, maxSize = 400) {
+    if (set.has(val)) {
+      set.delete(val);
+      set.add(val);
+      return;
+    }
+    set.add(val);
+    while (set.size > maxSize) {
+      const oldest = set.values().next().value;
+      if (oldest === undefined) break;
+      set.delete(oldest);
+    }
+  }
+
+  function pruneHandledFingerprints(now = Date.now(), maxAgeMs = 60_000, maxSize = 200) {
+    for (const [fp, ts] of state.handledFingerprints.entries()) {
+      if (now - ts > maxAgeMs) state.handledFingerprints.delete(fp);
+    }
+    while (state.handledFingerprints.size > maxSize) {
+      const oldest = state.handledFingerprints.keys().next().value;
+      if (oldest === undefined) break;
+      state.handledFingerprints.delete(oldest);
+    }
+  }
 
   function applyIslandCompactInPlace(compact) {
     compact = false;
@@ -548,7 +574,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     const norm = normalizeActivatedChatPath(pathname);
     if (!norm || isHomeUrlPath(norm)) return;
     if (!state.activatedChatPaths.has(norm)) {
-      state.activatedChatPaths.add(norm);
+      addBoundedSet(state.activatedChatPaths, norm, 200);
       persistActivatedPaths();
     }
   }
@@ -1612,6 +1638,11 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   function clearRevealablePathButtons() {
     clearPathRevealToast();
     for (const btn of document.querySelectorAll('[data-gb-path-reveal="1"]')) {
+      const prev = btn.previousSibling;
+      if (prev && prev.nodeType === 1) {
+        prev._gbPathSig = null;
+        prev._gbPathResolved = "";
+      }
       btn.remove();
     }
   }
@@ -1675,15 +1706,23 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     }
     const projects = state.dashboard?.projects ?? [];
     const hasWorkspace = projects.length > 0;
+    const projectsSig = projects.map((p) => `${p?.id || ""}:${p?.path || ""}`).join("|");
     const codes = document.querySelectorAll("code");
     for (const codeEl of codes) {
       if (!codeEl || !codeEl.parentElement) continue;
       if (topHost.contains(codeEl) || bottomHost.contains(codeEl)) continue;
       const existingNext = codeEl.nextSibling;
-      const hasBtn =
+      const hasBtn = Boolean(
         existingNext &&
         existingNext.nodeType === 1 &&
-        existingNext.getAttribute?.("data-gb-path-reveal") === "1";
+        existingNext.getAttribute?.("data-gb-path-reveal") === "1"
+      );
+
+      const rawText = codeEl.textContent || "";
+      const scanSig = `${projectsSig}|${rawText.length}|${rawText.slice(0, 48)}`;
+      if (codeEl._gbPathSig === scanSig && (codeEl._gbPathResolved ? hasBtn : !hasBtn)) {
+        continue;
+      }
 
       const insideModelReply = isCodeInModelReply(codeEl);
       const insideExcluded =
@@ -1693,10 +1732,12 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
             'pre, a, button, textarea, input, [contenteditable="true"], [contenteditable=""], [data-gb-hijacked], remy-confirmation-card, remy-confirmation-card-v2, [data-preview-consent-card]'
           )
         );
-      const rawText = codeEl.textContent || "";
       const resolvedPath = insideExcluded
         ? null
         : extractRevealableLocalPath(rawText, { projects, hasWorkspace });
+
+      codeEl._gbPathSig = scanSig;
+      codeEl._gbPathResolved = resolvedPath || "";
 
       if (!resolvedPath) {
         if (hasBtn) existingNext.remove();
@@ -1772,10 +1813,10 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       if (hasDashSummary) {
         const lt = dash?.lastToolCall;
         if (!state.lastToolCallSeeded) {
-          if (lt?.id) state.seenToolCallIds.add(lt.id);
+          if (lt?.id) addBoundedSet(state.seenToolCallIds, lt.id, 400);
           state.lastToolCallSeeded = true;
         } else if (lt?.id && !state.seenToolCallIds.has(lt.id)) {
-          state.seenToolCallIds.add(lt.id);
+          addBoundedSet(state.seenToolCallIds, lt.id, 400);
           if (
             lt.action !== "policy.save" &&
             lt.action !== "policy_save" &&
@@ -1797,13 +1838,13 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       if (actRes) {
         const freshActs = actRes.items ?? [];
         if (!state.activitySeeded) {
-          for (const x of freshActs) state.seenActivityIds.add(x.id);
+          for (const x of freshActs) addBoundedSet(state.seenActivityIds, x.id, 400);
           state.activitySeeded = true;
         } else {
           let newestFresh = null;
           for (const x of freshActs) {
             if (!state.seenActivityIds.has(x.id)) {
-              state.seenActivityIds.add(x.id);
+              addBoundedSet(state.seenActivityIds, x.id, 400);
               if (!newestFresh) newestFresh = x;
             }
           }
@@ -1867,6 +1908,15 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     } finally {
       state.loading = false;
       if (destroyed) return;
+      pruneHandledFingerprints();
+      const projsSig = (state.dashboard?.projects ?? []).map((p) => `${p.id}:${p.isDefault ? 1 : 0}`).join("|");
+      const projectsChanged = projsSig !== lastProjectsSig;
+      lastProjectsSig = projsSig;
+      const showOwnActiveCalls =
+        state.drawerTab === "records" ||
+        activeApprovals().length > 0 ||
+        (transport.mode === "extension" ? mcpActivity.isGeminiGenerating() : true) ||
+        mcpActivity.isCurrentSessionResidualWindow();
       const nextSig = JSON.stringify({
         err: state.transportError,
         ctxInv: state.contextInvalidated,
@@ -1874,17 +1924,20 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         st: state.dashboard?.service?.state,
         enf: state.dashboard?.enforcement,
         proj: state.selectedProjectId,
-        projs: (state.dashboard?.projects ?? []).map((p) => `${p.id}:${p.isDefault ? 1 : 0}`),
+        projs: projsSig,
         wsAdd: Boolean(state.dashboard?.capabilities?.workspaceAdd),
         pathReveal: Boolean(state.dashboard?.capabilities?.pathReveal),
         rev: state.policyRevision,
         conns: state.dashboard?.connections?.length ?? 0,
-        activeCalls: (state.dashboard?.activeCalls ?? []).map((c) => c?.id || c?.action || c?.tool),
-        lastTool: state.dashboard?.lastToolCall
-          ? `${state.dashboard.lastToolCall.id}:${state.dashboard.lastToolCall.status}`
-          : null,
+        activeCalls: showOwnActiveCalls
+          ? (state.dashboard?.activeCalls ?? []).map((c) => c?.id || c?.action || c?.tool)
+          : [],
+        lastTool:
+          state.drawerTab === "records" && state.dashboard?.lastToolCall
+            ? `${state.dashboard.lastToolCall.id}:${state.dashboard.lastToolCall.status}`
+            : null,
         apps: state.approvals.map((a) => `${a.id}:${a.status}`),
-        acts: state.activities.slice(0, 8).map((a) => `${a.id}:${a.status}`),
+        acts: state.drawerTab === "records" ? state.activities.slice(0, 8).map((a) => `${a.id}:${a.status}`) : [],
       });
       if (!silent || nextSig !== lastSilentSig) {
         lastSilentSig = nextSig;
@@ -1894,7 +1947,9 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
           renderAll();
         }
       }
-      scanRevealablePaths();
+      if (!silent || projectsChanged) {
+        scanRevealablePaths();
+      }
     }
   }
 
@@ -2250,7 +2305,12 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       clearTimeout(islandHoverTimer);
       setIslandExpanded(false);
     }
-    layoutShuttle.scheduleTrack(620, true);
+    if (
+      clickedBtn ||
+      (target instanceof Element && target.closest("a, button, [role='button'], [role='menuitem'], [role='listitem']"))
+    ) {
+      layoutShuttle.scheduleTrack(620, true);
+    }
   };
   window.addEventListener("resize", onResize, { passive: true });
   window.addEventListener("popstate", onPopState);
@@ -2323,9 +2383,9 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       webConsent.scanWebConsent();
     }
     clearTimeout(mutateTimer);
-    // 流式输出文字等高频 DOM 变化时仅做防抖单次轻量检查，不再每帧触发 rAF 扫描
+    // 流式输出文字等高频 DOM 变化时仅做防抖单次轻量检查，不再每帧触发 rAF 扫描或强清位置缓存
     mutateTimer = setTimeout(() => {
-      layoutShuttle.syncAnchors(true);
+      layoutShuttle.syncAnchors(false);
       webConsent.scanWebConsent();
       scanRevealablePaths();
       mcpActivity.scanDomMcpActivity();
@@ -2346,9 +2406,10 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       if (destroyed) return;
       const busy =
         mcpActivity.scanDomMcpActivity() ||
-        (state.dashboard?.activeCalls?.length ?? 0) > 0 ||
+        mcpActivity.isCurrentSessionResidualWindow() ||
         state.approvals.some((a) => a.status === "running");
-      const delay = busy ? 850 : 3000;
+      const hasBgCalls = (state.dashboard?.activeCalls?.length ?? 0) > 0;
+      const delay = busy ? 850 : hasBgCalls ? 1800 : 3000;
       liveTimer = setTimeout(async () => {
         if (destroyed) return;
         if (!document.hidden && !state.loading && state.decidingIds.size === 0 && state.policySaveState !== "saving") {

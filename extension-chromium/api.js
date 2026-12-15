@@ -71,11 +71,91 @@ function classifyNativeError(rawMessage) {
   };
 }
 
-async function sendNativeRaw(host, payload) {
-  if (isDesktopApp()) {
-    const api = await waitForDesktopApi();
-    return api.dispatch(payload);
+const NATIVE_IDLE_CLOSE_MS = 60_000;
+const NATIVE_CALL_TIMEOUT_MS = 15_000;
+let nativePort = null;
+let nativePortHost = null;
+let nativeRuntime = null;
+let nativeIdleTimer = null;
+const nativeQueue = [];
+
+function clearNativeIdleTimer() {
+  if (nativeIdleTimer !== null) {
+    clearTimeout(nativeIdleTimer);
+    nativeIdleTimer = null;
   }
+}
+
+export function resetNativePort() {
+  clearNativeIdleTimer();
+  const port = nativePort;
+  nativePort = null;
+  nativePortHost = null;
+  nativeRuntime = null;
+  while (nativeQueue.length > 0) {
+    const entry = nativeQueue.shift();
+    clearTimeout(entry.timer);
+    entry.reject(
+      Object.assign(new Error("本机通信连接已重置。"), { code: "native_disconnected" })
+    );
+  }
+  try {
+    port?.disconnect?.();
+  } catch {}
+}
+
+function scheduleNativeIdleClose() {
+  clearNativeIdleTimer();
+  if (!nativePort || nativeQueue.length > 0) return;
+  nativeIdleTimer = setTimeout(() => {
+    nativeIdleTimer = null;
+    if (nativeQueue.length === 0) {
+      resetNativePort();
+    }
+  }, NATIVE_IDLE_CLOSE_MS);
+}
+
+function ensureNativePort(runtime, host) {
+  if (nativePort && nativePortHost === host && nativeRuntime === runtime) {
+    return nativePort;
+  }
+  resetNativePort();
+  const port = runtime.connectNative(host);
+  nativePort = port;
+  nativePortHost = host;
+  nativeRuntime = runtime;
+
+  port.onMessage.addListener((reply) => {
+    const entry = nativeQueue.shift();
+    if (entry) {
+      clearTimeout(entry.timer);
+      entry.resolve(reply);
+    }
+    if (nativeQueue.length === 0) scheduleNativeIdleClose();
+  });
+
+  port.onDisconnect.addListener(() => {
+    if (nativePort !== port) return;
+    const rawErr =
+      runtime.lastError?.message ??
+      port.error?.message ??
+      "Native host has exited.";
+    const info = classifyNativeError(rawErr);
+    clearNativeIdleTimer();
+    nativePort = null;
+    nativePortHost = null;
+    nativeRuntime = null;
+    while (nativeQueue.length > 0) {
+      const entry = nativeQueue.shift();
+      clearTimeout(entry.timer);
+      entry.reject(Object.assign(new Error(info.message), { code: info.code }));
+    }
+  });
+
+  return port;
+}
+
+function sendViaOneShot(host, payload) {
   if (globalThis.browser?.runtime?.sendNativeMessage) {
     return globalThis.browser.runtime.sendNativeMessage(host, payload).catch((err) => {
       const info = classifyNativeError(err?.message ?? err);
@@ -105,6 +185,61 @@ async function sendNativeRaw(host, payload) {
       code: "unavailable",
     })
   );
+}
+
+function sendViaPersistentPort(runtime, host, payload) {
+  return new Promise((resolve, reject) => {
+    let port;
+    try {
+      port = ensureNativePort(runtime, host);
+    } catch (err) {
+      const info = classifyNativeError(err?.message ?? err);
+      reject(Object.assign(new Error(info.message), { code: info.code }));
+      return;
+    }
+    clearNativeIdleTimer();
+    const entry = {
+      resolve,
+      reject,
+      timer: setTimeout(() => {
+        const idx = nativeQueue.indexOf(entry);
+        if (idx >= 0) nativeQueue.splice(idx, 1);
+        resetNativePort();
+        reject(Object.assign(new Error("本机通信超时，已重置连接。"), { code: "native_timeout" }));
+      }, NATIVE_CALL_TIMEOUT_MS),
+    };
+    nativeQueue.push(entry);
+    try {
+      port.postMessage(payload);
+    } catch (err) {
+      const idx = nativeQueue.indexOf(entry);
+      if (idx >= 0) nativeQueue.splice(idx, 1);
+      clearTimeout(entry.timer);
+      resetNativePort();
+      const info = classifyNativeError(err?.message ?? err);
+      reject(Object.assign(new Error(info.message), { code: info.code }));
+    }
+  });
+}
+
+async function sendNativeRaw(host, payload) {
+  if (isDesktopApp()) {
+    const api = await waitForDesktopApi();
+    return api.dispatch(payload);
+  }
+  // 文件夹选择框会阻塞等待用户手动点击，走一次性通道避免阻塞长连接上的轮询帧
+  if (payload?.op === "projects.pick") {
+    return sendViaOneShot(host, payload);
+  }
+  const runtime = globalThis.browser?.runtime?.connectNative
+    ? globalThis.browser.runtime
+    : globalThis.chrome?.runtime?.connectNative
+      ? globalThis.chrome.runtime
+      : null;
+  if (runtime) {
+    return sendViaPersistentPort(runtime, host, payload);
+  }
+  return sendViaOneShot(host, payload);
 }
 
 async function request(op, fields = {}) {

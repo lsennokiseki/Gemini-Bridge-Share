@@ -1,4 +1,4 @@
-# Gemini Bridge 定制分享包 (`v0.1.2-mod69`)
+# Gemini Bridge 定制分享包 (`v0.1.2-mod70`)
 
 基于开源项目 [`Sword-New-New/Gemini-Bridge`](https://github.com/Sword-New-New/Gemini-Bridge)（`v0.1.2`，MIT）深度定制的本地 MCP 桥接增强版，让 **Gemini 网页端** 在逐次审批的安全边界内直接读写本机项目文件、检索代码、运行终端命令并管理多项目会话。
 
@@ -58,7 +58,7 @@
      ```
      *(如果你用的是免费临时隧道，重连后 `/mcp` 地址会变化，按终端/剪贴板提示到 `gemini.google.com/apps` 更新并 `approve` 新配对码即可；若使用固定域名且只想不断连重启后端，可改用 `-Action RestartMcp`。)*
    - **平时手动开窗口跑 `gemini-bridge tunnel`**：按 `Ctrl+C` 关掉旧窗口再重新运行一次即可。
-3. **刷新浏览器扩展和网页**：打开 `chrome://extensions`（Edge 为 `edge://extensions`），点 **Gemini Bridge** 卡片上的**刷新**图标（确认版本号变为 `0.1.2-mod69`），再切回 `gemini.google.com` 按 **`F5`**。
+3. **刷新浏览器扩展和网页**：打开 `chrome://extensions`（Edge 为 `edge://extensions`），点 **Gemini Bridge** 卡片上的**刷新**图标（确认版本号变为 `0.1.2-mod70`），再切回 `gemini.google.com` 按 **`F5`**。
 4. **验证正常**：运行 `powershell -ExecutionPolicy Bypass -File ".\scripts\diagnose.ps1"` 确认进程、端口和连接正常。
 
 ---
@@ -70,6 +70,7 @@
 - **自动读取项目规范 (`AGENTS.md`)**：调用 `file_access_scope` 时自动带回项目根目录的 `AGENTS.md` / `GEMINI.md` / `CLAUDE.md`，让 AI 开局就懂你的项目约定。
 - **默认模型、思考等级与对话/任务模式固定 + 用量显示**：支持新会话自动切换指定模型、思考深度与「对话 / 任务」模式，并在控制栏展示当前账号用量。
 - **网页确认卡稳健放行 + 原生选目录与改版快照**：支持自动跳过网页端确认卡（含未消费自动展开原卡兜底）；侧栏与页内面板可直接调起 Windows 原生文件夹选择框，遇到 Gemini 网页改版可一键采集脱敏 DOM 快照辅助适配。
+- **高并发与长连接性能优化（`mod70`）**：Native Messaging 改用持久长连接复用并增加后台请求去重与短缓存；前端消除流式重排与后台会话重绘风暴；后端文件工具与控制面全链路 `asyncio.to_thread` 异步化，多标签高频并发下稳定流畅。
 - **高并发命令执行、写前撤回保护与唤醒自愈**：支持 PowerShell 7 实机定位与 48 路高并发、SQLite WAL 加固、`run_command` 反引号预检、写/改文件前自动保存 Undo 撤回快照（`undo_restore.ps1`）、`project_handoff` 跨对话交接单，以及睡眠唤醒后秒级自动救活隧道。
 
 完整增强清单见 [`docs/CUSTOM_FEATURES.md`](./docs/CUSTOM_FEATURES.md)。
@@ -100,7 +101,7 @@
 | `AI_INSTALL_GUIDE.md` | 面向 AI 与进阶用户的确定性分步安装、绑定与排障 SOP |
 | `sync_to_appdata.ps1` | 前端/后端语法校验 + 上游 `0.1.2` 强版本门禁 + 同步脚本 |
 | `backend/gemini_bridge/` | 16 个后端定制补丁模块（覆盖安装到上游 `v0.1.2` venv 中） |
-| `extension-chromium/` | 完整定制版 Chromium 扩展（`0.1.2-mod69`） |
+| `extension-chromium/` | 完整定制版 Chromium 扩展（`0.1.2-mod70`） |
 | `scripts/` | 一键只读自检（`diagnose.ps1`）、开机与唤醒自愈（`manage_autostart.ps1` / `run_tunnel_hidden.ps1`）、Undo 撤回（`undo_restore.ps1`）与可选固定域名配置示例 |
 | `docs/` | 定制功能清单、多账号接入、故障速查与网页改版适配 SOP |
 | `templates/` | 可直接复制到 Gemini 的助手技能模板与 `AGENTS.md` 示例 |

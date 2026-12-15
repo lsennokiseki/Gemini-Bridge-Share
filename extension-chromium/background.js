@@ -18,6 +18,49 @@ import {
 const ext = globalThis.browser ?? globalThis.chrome;
 const CHANNEL = "gemini-bridge-v1";
 const ALLOWED_ORIGIN = "https://gemini.google.com";
+const DASHBOARD_CACHE_TTL_MS = 450;
+
+let dashboardCache = null; // { at: number, data: object }
+let dashboardInflight = null;
+let approvalsInflight = null;
+let activityHeadInflight = null;
+
+function invalidateDashboardCache() {
+  dashboardCache = null;
+}
+
+function getDashboardCoalesced() {
+  if (dashboardCache && Date.now() - dashboardCache.at < DASHBOARD_CACHE_TTL_MS) {
+    return Promise.resolve(dashboardCache.data);
+  }
+  if (dashboardInflight) return dashboardInflight;
+  dashboardInflight = getDashboard()
+    .then((data) => {
+      dashboardCache = { at: Date.now(), data };
+      return data;
+    })
+    .finally(() => {
+      dashboardInflight = null;
+    });
+  return dashboardInflight;
+}
+
+function listApprovalsCoalesced() {
+  if (approvalsInflight) return approvalsInflight;
+  approvalsInflight = listApprovals().finally(() => {
+    approvalsInflight = null;
+  });
+  return approvalsInflight;
+}
+
+function listActivityCoalesced(cursor = null) {
+  if (cursor !== null && cursor !== undefined) return listActivity(cursor);
+  if (activityHeadInflight) return activityHeadInflight;
+  activityHeadInflight = listActivity(null).finally(() => {
+    activityHeadInflight = null;
+  });
+  return activityHeadInflight;
+}
 
 // Chrome / Edge：点击工具栏扩展图标时直接打开侧栏面板
 try {
@@ -79,24 +122,29 @@ async function handleOperation(message, sender) {
   const op = message?.op;
   switch (op) {
     case "dashboard.get":
-      return getDashboard();
+      return getDashboardCoalesced();
     case "path.reveal":
       return revealPath(message.path, message.projectId);
     case "projects.add":
+      invalidateDashboardCache();
       return addWorkspace(message.path, message.name, message.makeDefault);
     case "projects.pick":
       return pickWorkspaceFolder();
     case "policy.save":
+      invalidateDashboardCache();
       return saveProjectPolicy(message.projectId, message.policy, message.revision);
     case "approvals.list":
-      return listApprovals();
+      return listApprovalsCoalesced();
     case "approvals.decide":
+      invalidateDashboardCache();
       return decideApproval(message.id, message.decision);
     case "activity.list":
-      return listActivity(message.cursor ?? null);
+      return listActivityCoalesced(message.cursor ?? null);
     case "calls.stop":
+      invalidateDashboardCache();
       return stopCall(message.id);
     case "bridge.pause":
+      invalidateDashboardCache();
       return setBridgePaused(Boolean(message.paused));
     case "dom.snapshot":
       return saveDomSnapshot(message.snapshot);

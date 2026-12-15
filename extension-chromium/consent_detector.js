@@ -25,6 +25,7 @@ export function describeGeminiConsent(labels) {
 }
 
 const DENY_WORDS = new Set(["不允许", "拒绝", "取消", "dontallow", "deny", "cancel", "reject"]);
+const DENY_QUICK_RE = /(?:不允许|拒绝|取消|don[’']?t\s*allow|deny|cancel|reject)/i;
 const ONCE_WORDS = new Set(["允许一次", "允许此次操作", "allowonce", "allowthisaction"]);
 const UNSPEC_WORDS = new Set(["允许", "allow", "approve"]);
 const PERSIST_WORDS = new Set(["始终允许", "alwaysallow"]);
@@ -101,6 +102,10 @@ function isVisibleButton(node) {
   return rect.width > 0 && rect.height > 0;
 }
 
+function quickButtonRawText(node) {
+  return (node?.textContent || node?.getAttribute?.("aria-label") || "").trim();
+}
+
 function buttonText(node) {
   return (node.innerText || node.textContent || node.getAttribute("aria-label") || "").trim();
 }
@@ -131,9 +136,9 @@ function findSafeHideContainer(cardEl, root, ignoreRoot) {
       (b) => (!ignoreRoot || !ignoreRoot.contains(b)) && isVisibleButton(b)
     );
     if (btns.length > 6 || hasOuterGuardButton(btns)) break;
-    const curText = (cur.innerText || cur.textContent || "").replace(/\s+/g, " ").trim();
+    const curText = (cur.textContent || cur.innerText || "").replace(/\s+/g, " ").trim();
     if (curText.length > 420 || /正在等待你输入|waiting for your input/i.test(curText)) break;
-    const prevText = (hideEl.innerText || hideEl.textContent || "").replace(/\s+/g, " ").trim();
+    const prevText = (hideEl.textContent || hideEl.innerText || "").replace(/\s+/g, " ").trim();
     const addedLen = curText.length - prevText.length;
     if (addedLen <= 64) {
       hideEl = cur;
@@ -147,9 +152,9 @@ function findSafeHideContainer(cardEl, root, ignoreRoot) {
 }
 
 function nonButtonTextLength(container, buttons) {
-  let full = (container.innerText || container.textContent || "").replace(/\s+/g, " ").trim();
+  let full = (container.textContent || container.innerText || "").replace(/\s+/g, " ").trim();
   for (const b of buttons) {
-    const label = buttonText(b);
+    const label = quickButtonRawText(b) || buttonText(b);
     if (label) full = full.replace(label, " ");
   }
   return full.replace(/\s+/g, "").length;
@@ -207,15 +212,24 @@ function findCardContainer(btn, root, ignoreRoot) {
 }
 
 export function scanGeminiConsentCards(root = document, ignoreRoot = null) {
-  const allButtons = [...root.querySelectorAll('button, [role="button"]')].filter(
-    (b) => (!ignoreRoot || !ignoreRoot.contains(b)) && isVisibleButton(b)
-  );
+  // 先用零重排的 textContent/aria-label 快速预筛，避免流式输出期间对全页上百个无关按钮触发同步重排
+  const candidateDenyBtns = [];
+  for (const btn of root.querySelectorAll('button, [role="button"]')) {
+    const raw = quickButtonRawText(btn);
+    if (!raw || raw.length > 64 || !DENY_QUICK_RE.test(raw)) continue;
+    if (ignoreRoot && ignoreRoot.contains(btn)) continue;
+    if (!isVisibleButton(btn)) continue;
+    const norm = normalizeLabel(buttonText(btn));
+    if (DENY_WORDS.has(norm)) {
+      candidateDenyBtns.push(btn);
+    }
+  }
+  if (candidateDenyBtns.length === 0) return [];
+
   const seenHideEls = new Set();
   const detected = [];
 
-  for (const btn of allButtons) {
-    const norm = normalizeLabel(buttonText(btn));
-    if (!DENY_WORDS.has(norm)) continue;
+  for (const btn of candidateDenyBtns) {
     const match = findCardContainer(btn, root, ignoreRoot);
     if (!match) continue;
 

@@ -226,13 +226,17 @@ def _read_batch(projects, files, project, worktree):
 
 
 def add_edit_tools(mcp, projects, *, state_dir=None):
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
-    def read_lines(path: str, start_line: Annotated[int, Field(ge=1)] = 1,
-                   max_lines: Annotated[int, Field(ge=1, le=400)] = 100,
-                   project: str | None = None, worktree: str | None = None) -> dict:
-        """Read numbered lines (1-based) of a local UTF-8 source/project file (按行号读取本机项目代码/文本文件). Returns exact text, next_line and whole-file sha256 for apply_patch."""
+    def _read_lines_sync(path: str, start_line: int, max_lines: int,
+                         project: str | None, worktree: str | None) -> dict:
         _, _, checkout = projects.select(project, worktree)
         return lines_at(projects.path(checkout, path), start_line, max_lines)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+    async def read_lines(path: str, start_line: Annotated[int, Field(ge=1)] = 1,
+                         max_lines: Annotated[int, Field(ge=1, le=400)] = 100,
+                         project: str | None = None, worktree: str | None = None) -> dict:
+        """Read numbered lines (1-based) of a local UTF-8 source/project file (按行号读取本机项目代码/文本文件). Returns exact text, next_line and whole-file sha256 for apply_patch."""
+        return await asyncio.to_thread(_read_lines_sync, path, start_line, max_lines, project, worktree)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     async def read_project_files(
@@ -242,11 +246,8 @@ def add_edit_tools(mcp, projects, *, state_dir=None):
         """Batch-read up to 12 local project UTF-8 file ranges in one call (批量读取本机项目多个代码/文本文件). Each result includes its full-file sha256 for apply_patch, numbered range and next_line. Paths stay in the selected checkout; a failed file is reported separately without losing other results."""
         return await asyncio.to_thread(_read_batch, projects, files, project, worktree)
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
-    def apply_patch(path: str, expected_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")],
-                    edits: Annotated[list[Edit], Field(min_length=1, max_length=24)],
-                    dry_run: bool = False, project: str | None = None, worktree: str | None = None) -> dict:
-        """Edit an existing local project file by replacing exact old_text with new_text (精准修改本机代码/项目文件，优先使用，会弹出本机 Diff 审批); all edits refer to the original. Rejects stale hashes, ambiguous or overlapping matches. Optional start_line disambiguates; dry_run previews the unified diff."""
+    def _apply_patch_sync(path: str, expected_sha256: str, edits: list[Edit],
+                          dry_run: bool, project: str | None, worktree: str | None) -> dict:
         proj_id, _, checkout = projects.select(project, worktree)
         dest = projects.path(checkout, path)
         undo_ctx = (
@@ -255,3 +256,10 @@ def add_edit_tools(mcp, projects, *, state_dir=None):
             else None
         )
         return patch_at(dest, str(dest.relative_to(checkout)), expected_sha256, edits, dry_run, undo_ctx=undo_ctx)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
+    async def apply_patch(path: str, expected_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")],
+                          edits: Annotated[list[Edit], Field(min_length=1, max_length=24)],
+                          dry_run: bool = False, project: str | None = None, worktree: str | None = None) -> dict:
+        """Edit an existing local project file by replacing exact old_text with new_text (精准修改本机代码/项目文件，优先使用，会弹出本机 Diff 审批); all edits refer to the original. Rejects stale hashes, ambiguous or overlapping matches. Optional start_line disambiguates; dry_run previews the unified diff."""
+        return await asyncio.to_thread(_apply_patch_sync, path, expected_sha256, edits, dry_run, project, worktree)

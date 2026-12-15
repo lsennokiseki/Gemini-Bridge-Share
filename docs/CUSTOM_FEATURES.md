@@ -1,4 +1,4 @@
-# Gemini Bridge 定制增强功能清单 (`v0.1.2-mod69`)
+# Gemini Bridge 定制增强功能清单 (`v0.1.2-mod70`)
 
 本分享包基于上游 `Sword-New-New/Gemini-Bridge` `v0.1.2`（MIT）进行深度增强，**零新增第三方 Python 依赖**，完全复用上游 `v0.1.2` 的 venv 与运行机制。
 
@@ -28,6 +28,9 @@
 7. **侧栏原生文件夹选择器与网页改版快照 (`overlay/ui_panels.js` / `overlay/dom_snapshot.js`)**
    - 侧栏与页内「添加工作目录」表单支持点击「选择…」调用 Windows 原生文件夹对话框。
    - 侧栏内置「采集界面结构（3秒后）」按钮，Gemini 网页改版时可一键导出脱敏 DOM 骨架与确认卡结构到 `%LOCALAPPDATA%\GeminiBridge\logs\dom_snapshot.json` 辅助快速适配。
+8. **高并发与单页长连接性能优化 (`api.js` / `background.js` / `consent_detector.js` / `bridge_overlay.js`)**
+   - `api.js` 改用 `chrome.runtime.connectNative` 复用持久化 Native Messaging 通道（60 秒空闲自动断开、断线自动重建、15 秒单次超时防死锁），避免高频轮询反复拉起 `cmd.exe + python.exe`；`background.js` 对 `dashboard.get` 增加 450 ms 短缓存与并发合并，并对 `approvals.list` / `activity.list` 做并发去重。
+   - `consent_detector.js` 增加零重排快速预筛；`bridge_overlay.js` 为 `scanRevealablePaths` 增加节点级增量缓存，并优化 `refreshAll` 静默比对与轮询调度，消除流式重排与后台多会话串联重绘风暴。
 
 ---
 
@@ -49,7 +52,19 @@
 7. **全量追踪日志、只读自检与睡眠唤醒自愈 (`service.py` / `scripts/diagnose.ps1` / `scripts/manage_autostart.ps1` / `scripts/run_tunnel_hidden.ps1`)**
    - 每次 MCP 工具调用写入 `%LOCALAPPDATA%\GeminiBridge\logs\mcp_trace.jsonl`（2 MB 自动滚动），配合 `scripts/diagnose.ps1`（支持按时间/连接/项目/错误过滤与公网探测）一键排查。
    - `manage_autostart.ps1` 支持注册系统睡眠唤醒事件任务 `GeminiBridgeWakeCheck`，休眠醒来自动探测公网 `/healthz` 并秒级重启 `cloudflared`；支持 `-RestartMcp` 不断隧道平滑重启后端。
-8. **可选增强与平滑降级**
+8. **后端工具与控制面全链路异步化 (`files.py` / `project_edit.py` / `permission_engine.py`)**
+   - 将全量文件与补丁工具（`file_access_scope`、`list_directory`、`read_file`、`write_file`、`create_upload_url`、`create_download_url`、`create_directory`、`move_file`、`read_lines`、`apply_patch`）及控制面事务/追踪落盘统一下放 `asyncio.to_thread` 线程池，消除同步 `git` 子进程与磁盘 I/O 对事件循环的阻塞。
+9. **可选增强与平滑降级**
    - `native_host.py` 的 `projects.pick` 使用标准库 `tkinter`，若环境缺少 Tk 会自动提示手动粘贴路径，不影响服务运行。
    - `service.py` 自动探测 `rtk`，未安装时静默跳过。
    - `antigravity_sessions.py` 为可选功能（读取本机 Antigravity 会话库）；未安装 Antigravity 不影响服务启动与其他工具正常使用。
+
+---
+
+## 3. 近期版本变更日志
+
+- **`v0.1.2-mod70`（2026-12-15）**：单页高频连开/高并发性能优化（前端消除流式重排与后台串联重绘风暴、Native Messaging 持久长连接与后台 450 ms 短缓存/并发去重、后端文件工具与控制面全链路 `asyncio.to_thread` 异步化，新增性能与并发回归测试）。
+- **`v0.1.2-mod69`（2026-12-15）**：分享包文档与原地升级指南完善（补充从旧版如 `mod53` 原地升级 SOP、对齐前后端模块说明与脱敏校验）。
+- **`v0.1.2-mod68`（2026-12-15）**：高并发接力与 SQLite 控制面加固（并发命令上限提至 `48` 路、SQLite WAL 与连接统一加固、`read_file` 单次读取上限放宽至 `64 KiB` / 硬上限 `128 KiB`）。
+- **`v0.1.2-mod67`（2026-12-15）**：新会话与首页恢复“最近一次切换的项目”自动沿用，同时保留已绑定历史会话隔离与防串台门禁。
+- **`v0.1.2-mod66`（2026-12-15）**：精简项目按钮视觉、修复下拉菜单圆点左侧裁切并将项目色板扩展至 8 色。

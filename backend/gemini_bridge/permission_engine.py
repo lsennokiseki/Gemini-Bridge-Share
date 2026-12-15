@@ -5,9 +5,12 @@ import contextlib
 import contextvars
 import json
 import logging
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
+
+import anyio
 
 from mcp import types
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -121,6 +124,7 @@ class Permissions:
         mcp.permissions = self
         self.local_jobs = {}
         self.background_jobs = set()
+        self._links_lock = threading.Lock()
         self.links = None
         self.sync_links()
         self.store.register_catalog(self.instance, dict(projects.config, plugins=plugins.metadata, capabilities=plugins.capabilities), self.links)
@@ -140,10 +144,11 @@ class Permissions:
         return active_call.get()
 
     def sync_links(self):
-        links = self.auth.connections()
-        if links != self.links:
-            self.store.sync_links(self.instance, links)
-            self.links = links
+        with self._links_lock:
+            links = self.auth.connections()
+            if links != self.links:
+                self.store.sync_links(self.instance, links)
+                self.links = links
 
     def identity(self, cid):
         self.sync_links()
@@ -241,6 +246,79 @@ class Permissions:
         with self.projects.snapshot():
             return await self._snapshot_call(cid, name, arguments)
 
+    def _authorize_call_sync(self, cid, name, a, trace):
+        if self.store.is_paused():
+            trace["status"] = "denied"
+            trace["mode"] = "paused"
+            trace["error"] = "PermissionError: Gemini Bridge is paused by the user. Stop calling local tools until resumed."
+            with self.store.tx() as db:
+                self.store.event(
+                    db,
+                    None,
+                    cid,
+                    a.get("project"),
+                    name,
+                    "denied",
+                    f"已暂停拦截 · {name}",
+                    "用户已在 Gemini Bridge 控制栏开启暂停。",
+                )
+            raise PermissionError(
+                "Gemini Bridge is paused by the user. Stop calling local tools until resumed."
+            )
+        try:
+            scope = self.resolver.resolve(cid, name, a)
+        except (OSError, ValueError) as exc:
+            trace["status"] = "denied"
+            trace["error"] = f"{type(exc).__name__}: {exc}"
+            with self.store.tx() as db:
+                self.store.event(
+                    db,
+                    None,
+                    cid,
+                    a.get("project"),
+                    name,
+                    "denied",
+                    "操作的范围或参数未通过检查。",
+                    str(exc)[:800],
+                )
+            raise
+        trace["project"] = scope.project
+        with self.store.tx() as db:
+            if self._maybe_inherit_initial_policies(db, cid):
+                trace["inherited_policies"] = True
+            revision, policy = self.store.policy(db, cid, scope.project)
+            mode = scope.mode(policy)
+            trace["mode"] = mode
+            if mode == "deny":
+                self.store.event(db, None, cid, scope.project, name, "denied", scope.summary())
+        if mode == "deny":
+            trace["status"] = "denied"
+            trace["error"] = "PermissionError: Connection lacks permission for this project action."
+            raise PermissionError("Connection lacks permission for this project action.")
+        return scope, revision, mode
+
+    def _enqueue_ask_sync(self, cid, name, a, scope, revision, signature, diff):
+        with self.store.tx() as db:
+            if self.store.policy(db, cid, scope.project)[0] != revision:
+                raise PermissionError("Policy changed. Submit a fresh request.")
+            return self.store.enqueue(
+                db,
+                self.instance,
+                cid,
+                scope.project,
+                name,
+                scope.targets,
+                scope.impact,
+                diff,
+                a,
+                {"signature": signature, "permissions": scope.permissions},
+                revision,
+            )
+
+    def _record_call_event_sync(self, cid, project, name, status, summary, log=None):
+        with self.store.tx() as db:
+            self.store.event(db, None, cid, project, name, status, summary, log)
+
     async def _snapshot_call(self, cid, name, arguments):
         t0 = time.monotonic()
         trace = {
@@ -253,7 +331,7 @@ class Permissions:
             "args": _compact_trace_value(arguments if isinstance(arguments, dict) else {}),
         }
         try:
-            self.identity(cid)
+            await asyncio.to_thread(self.identity, cid)
             tool = self.mcp._tool_manager.get_tool(name)
             if not tool:
                 raise ValueError("Unknown tool.")
@@ -264,84 +342,24 @@ class Permissions:
             trace["args"] = _compact_trace_value(a)
             trace["project"] = a.get("project")
             if name == "approval_status":
-                res = self.status(cid, a["id"])
+                res = await asyncio.to_thread(self.status, cid, a["id"])
                 trace["status"] = "succeeded"
                 trace["result_summary"] = _summarize_trace_result(res)
                 return res
             if name == "cancel_approval":
-                row = self.store.decide(a["id"], "cancel", cid)
+                row = await asyncio.to_thread(self.store.decide, a["id"], "cancel", cid)
                 res = {"id": row["id"], "status": row["status"]}
                 trace["status"] = "succeeded"
                 trace["result_summary"] = res
                 return res
-            if self.store.is_paused():
-                trace["status"] = "denied"
-                trace["mode"] = "paused"
-                trace["error"] = "PermissionError: Gemini Bridge is paused by the user. Stop calling local tools until resumed."
-                with self.store.tx() as db:
-                    self.store.event(
-                        db,
-                        None,
-                        cid,
-                        a.get("project"),
-                        name,
-                        "denied",
-                        f"已暂停拦截 · {name}",
-                        "用户已在 Gemini Bridge 控制栏开启暂停。",
-                    )
-                raise PermissionError(
-                    "Gemini Bridge is paused by the user. Stop calling local tools until resumed."
-                )
-            try:
-                scope = self.resolver.resolve(cid, name, a)
-            except (OSError, ValueError) as exc:
-                trace["status"] = "denied"
-                trace["error"] = f"{type(exc).__name__}: {exc}"
-                with self.store.tx() as db:
-                    self.store.event(
-                        db,
-                        None,
-                        cid,
-                        a.get("project"),
-                        name,
-                        "denied",
-                        "操作的范围或参数未通过检查。",
-                        str(exc)[:800],
-                    )
-                raise
-            trace["project"] = scope.project
-            with self.store.tx() as db:
-                if self._maybe_inherit_initial_policies(db, cid):
-                    trace["inherited_policies"] = True
-                revision, policy = self.store.policy(db, cid, scope.project)
-                mode = scope.mode(policy)
-                trace["mode"] = mode
-                if mode == "deny":
-                    self.store.event(db, None, cid, scope.project, name, "denied", scope.summary())
-            if mode == "deny":
-                trace["status"] = "denied"
-                trace["error"] = "PermissionError: Connection lacks permission for this project action."
-                raise PermissionError("Connection lacks permission for this project action.")
+            scope, revision, mode = await asyncio.to_thread(self._authorize_call_sync, cid, name, a, trace)
             if mode == "ask":
                 if len(json.dumps(a)) > 4 * 1024 * 1024:
                     raise ValueError("Operation is too large for the approval queue; use a transfer link.")
                 signature, diff = await asyncio.to_thread(preview, name, a, scope)
-                with self.store.tx() as db:
-                    if self.store.policy(db, cid, scope.project)[0] != revision:
-                        raise PermissionError("Policy changed. Submit a fresh request.")
-                    aid = self.store.enqueue(
-                        db,
-                        self.instance,
-                        cid,
-                        scope.project,
-                        name,
-                        scope.targets,
-                        scope.impact,
-                        diff,
-                        a,
-                        {"signature": signature, "permissions": scope.permissions},
-                        revision,
-                    )
+                aid = await asyncio.to_thread(
+                    self._enqueue_ask_sync, cid, name, a, scope, revision, signature, diff
+                )
                 receipt = {"id": aid, "status": "pending", "next": "Call approval_status with this id."}
                 trace["status"] = "pending"
                 trace["result_summary"] = receipt
@@ -354,12 +372,14 @@ class Permissions:
             except Exception as exc:
                 trace["status"] = "failed"
                 trace["error"] = f"{type(exc).__name__}: {exc}"
-                with self.store.tx() as db:
-                    self.store.event(db, None, cid, scope.project, name, "failed", str(exc)[:800])
+                await asyncio.to_thread(
+                    self._record_call_event_sync, cid, scope.project, name, "failed", str(exc)[:800]
+                )
                 raise
-            with self.store.tx() as db:
-                state, log = self.describe(result)
-                self.store.event(db, None, cid, scope.project, name, state, scope.summary(), log)
+            state, log = self.describe(result)
+            await asyncio.to_thread(
+                self._record_call_event_sync, cid, scope.project, name, state, scope.summary(), log
+            )
             trace["status"] = state
             trace["result_summary"] = _summarize_trace_result(result)
             return result
@@ -371,7 +391,8 @@ class Permissions:
             raise
         finally:
             trace["duration_ms"] = int((time.monotonic() - t0) * 1000)
-            _write_mcp_trace(self.store.path, trace)
+            with anyio.CancelScope(shield=True):
+                await asyncio.to_thread(_write_mcp_trace, self.store.path, trace)
 
     @staticmethod
     def describe(result):
@@ -426,8 +447,7 @@ class Permissions:
         finally:
             path_bindings.reset(token)
 
-    async def _execute_bound(self, cid, name, args, scope, revision, signature, approval_id):
-        tool = self.mcp._tool_manager.get_tool(name)
+    def _start_execution_sync(self, cid, name, args, scope, revision):
         current = self.resolver.resolve(cid, name, args)
         if current != scope:
             raise PermissionError("Operation target changed.")
@@ -435,7 +455,11 @@ class Permissions:
             rev, policy = self.store.policy(db, cid, scope.project)
             if rev != revision or scope.mode(policy) == "deny":
                 raise PermissionError("Project permissions changed.")
-            call_id = self.store.start_tool_call(db, self.instance, scope.project, name)
+            return self.store.start_tool_call(db, self.instance, scope.project, name)
+
+    async def _execute_bound(self, cid, name, args, scope, revision, signature, approval_id):
+        tool = self.mcp._tool_manager.get_tool(name)
+        call_id = await asyncio.to_thread(self._start_execution_sync, cid, name, args, scope, revision)
 
         token = executing_job.set((call_id, approval_id, cid))
         status = "failed"
@@ -455,7 +479,45 @@ class Permissions:
                 self.background_jobs.add(call_id)
             else:
                 self.local_jobs.pop(call_id, None)
-                self.store.finish_tool_call(self.instance, call_id, status)
+                with anyio.CancelScope(shield=True):
+                    await asyncio.to_thread(self.store.finish_tool_call, self.instance, call_id, status)
+
+    def _enrich_file_access_scope_sync(self, cid, raw):
+        with self.store.tx() as db:
+            allowed_projects = [
+                p
+                for p in self.projects.config["projects"]
+                if self.store.policy(db, cid, p)[1].get("read", "deny") != "deny"
+            ]
+            raw["registered_projects"] = allowed_projects
+            if isinstance(raw.get("project_roots"), dict):
+                allowed_set = set(allowed_projects)
+                raw["project_roots"] = {
+                    p: path
+                    for p, path in raw["project_roots"].items()
+                    if p in allowed_set
+                }
+        target_project = raw.get("project") if isinstance(raw, dict) else None
+        if target_project:
+            try:
+                hint = self.store.get_active_handoff_hint(target_project)
+                if hint:
+                    raw["handoff_hint"] = {
+                        **hint,
+                        "note": "仅当用户明确要求继续历史任务时，再调用 project_handoff(action='read', project=...) 读取详情；全新无关任务请忽略。",
+                    }
+            except Exception:
+                logger.exception("Could not query active handoff hint")
+            jobs = getattr(self.mcp, "command_jobs", None)
+            if jobs is not None:
+                try:
+                    active_jobs = jobs.list_for_project(
+                        target_project, cid, limit=5, recent_seconds=600
+                    )
+                    if active_jobs:
+                        raw["active_command_jobs"] = active_jobs
+                except Exception:
+                    logger.exception("Could not list active command jobs")
 
     async def _invoke_tool(self, tool, cid, name, args, scope, revision, signature):
         stamps = {path: stamp for path, stamp, *_ in signature}
@@ -485,45 +547,11 @@ class Permissions:
             before_publish.reset(publish_token)
             active_call.reset(context)
         if name == "file_access_scope":
-            with self.store.tx() as db:
-                allowed_projects = [
-                    p
-                    for p in self.projects.config["projects"]
-                    if self.store.policy(db, cid, p)[1].get("read", "deny") != "deny"
-                ]
-                raw["registered_projects"] = allowed_projects
-                if isinstance(raw.get("project_roots"), dict):
-                    allowed_set = set(allowed_projects)
-                    raw["project_roots"] = {
-                        p: path
-                        for p, path in raw["project_roots"].items()
-                        if p in allowed_set
-                    }
-            target_project = raw.get("project") if isinstance(raw, dict) else None
-            if target_project:
-                try:
-                    hint = self.store.get_active_handoff_hint(target_project)
-                    if hint:
-                        raw["handoff_hint"] = {
-                            **hint,
-                            "note": "仅当用户明确要求继续历史任务时，再调用 project_handoff(action='read', project=...) 读取详情；全新无关任务请忽略。",
-                        }
-                except Exception:
-                    logger.exception("Could not query active handoff hint")
-                jobs = getattr(self.mcp, "command_jobs", None)
-                if jobs is not None:
-                    try:
-                        active_jobs = jobs.list_for_project(
-                            target_project, cid, limit=5, recent_seconds=600
-                        )
-                        if active_jobs:
-                            raw["active_command_jobs"] = active_jobs
-                    except Exception:
-                        logger.exception("Could not list active command jobs")
+            await asyncio.to_thread(self._enrich_file_access_scope_sync, cid, raw)
         if name == "run_task":
-            self.remember_handle(raw["job_id"], "task", cid, scope)
+            await asyncio.to_thread(self.remember_handle, raw["job_id"], "task", cid, scope)
         if plugin_tool and plugin_tool.on_result:
-            plugin_tool.on_result(self, cid, name, scope, raw)
+            await asyncio.to_thread(plugin_tool.on_result, self, cid, name, scope, raw)
         converted = tool.fn_metadata.convert_result(raw)
         blocks, data = converted if isinstance(converted, tuple) else (converted, None)
         return types.CallToolResult(content=blocks, structuredContent=data)
