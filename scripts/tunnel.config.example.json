@@ -1,0 +1,7 @@
+{
+  "enabled": false,
+  "tunnelName": "my-gemini-bridge",
+  "origin": "https://mcp.example.com",
+  "port": 8765,
+  "cloudflaredConfig": "%USERPROFILE%\\.cloudflared\\config.yml"
+}
