@@ -380,6 +380,35 @@ export function createModelLockController(ctx) {
   let prevHadVisibleChatTurn = false;
   let destroyed = false;
 
+  function syncModelLockPending(onBlankHome = null, now = Date.now(), didSwitch = false) {
+    const curPath = location.pathname || "/";
+    const blankHome =
+      onBlankHome !== null ? Boolean(onBlankHome) : isHomeUrlPath(curPath) && !hasVisibleChatTurn(doc);
+    const pageStillLoading = Boolean(doc.readyState && doc.readyState !== "complete");
+    const budgetMs = pageStillLoading ? 12000 : 5000;
+    const withinBudget = !homeEpochEnteredAt || now - homeEpochEnteredAt < budgetMs;
+    const chatModePending = Boolean(
+      config.chatModeTarget && !checkedChatModeThisHomeEpoch && !userManuallyPickedChatMode
+    );
+    const modelOrThinkingPending = Boolean(
+      config.enabled && (config.target || config.thinkingTarget) && !checkedThisHomeEpoch && !userManuallyPickedModel
+    );
+    const nextPending = Boolean(
+      !destroyed && blankHome && withinBudget && (!configReady || chatModePending || modelOrThinkingPending)
+    );
+    const prevPending = Boolean(state.modelLockPending);
+    state.modelLockPending = nextPending;
+    if (!destroyed && !nextPending && !state.probingModel && !state.activatingConnector && (prevPending || didSwitch)) {
+      if (didSwitch && blankHome && !ctx.isConnectorActiveNow?.() && !state.userDeactivatedHome) {
+        state.autoActivateAttempted = false;
+      }
+      ctx.activationFsm?.onModelLockSettled?.(didSwitch);
+      if (!state.autoActivateAttempted) ctx.layout?.syncAnchors?.(false);
+    }
+    return nextPending;
+  }
+  syncModelLockPending(null, Date.now());
+
   function syncStringField(key, setterName, val) {
     const cleaned = String(val || "").trim();
     if (!cleaned || cleaned === config[key]) return;
@@ -879,6 +908,7 @@ export function createModelLockController(ctx) {
       if ((res?.ok && modelOk && thinkingOk) || autoCheckAttempts >= 3) {
         checkedThisHomeEpoch = true;
       }
+      syncModelLockPending(null, Date.now(), Boolean(res?.switched));
     });
   }
 
@@ -894,6 +924,7 @@ export function createModelLockController(ctx) {
     userManuallyPickedChatMode = false;
     clearTimeout(chatModeVerifyTimer);
     chatModeVerifyTimer = null;
+    syncModelLockPending(true, homeEpochEnteredAt);
   }
 
   function trySwitchChatModeOnBlankHome(now) {
@@ -946,6 +977,8 @@ export function createModelLockController(ctx) {
       if (afterMode === config.chatModeTarget || !curChatMode || chatModeAttempts >= 2) {
         checkedChatModeThisHomeEpoch = true;
       }
+      syncModelLockPending(true, Date.now(), afterMode === config.chatModeTarget);
+      if (afterMode === config.chatModeTarget) ctx.activationFsm?.onModelLockSettled?.(true);
       if (hadChipBefore && !ctx.isConnectorActiveNow?.() && !state.userDeactivatedHome) {
         state.autoActivateAttempted = false;
         ctx.layout?.syncAnchors?.(true);
@@ -974,9 +1007,10 @@ export function createModelLockController(ctx) {
     const now = Date.now();
     if (!initialSeenAt) initialSeenAt = now;
     if (!homeEpochEnteredAt) homeEpochEnteredAt = initialSeenAt;
+    const onBlankHome = isHomeUrlPath(curPath) && !curHasVisibleChatTurn;
+    syncModelLockPending(onBlankHome, now);
     if (now - initialSeenAt < 450 || now - homeEpochEnteredAt < 450 || state.activatingConnector) return;
 
-    const onBlankHome = isHomeUrlPath(curPath) && !curHasVisibleChatTurn;
     if (onBlankHome && trySwitchChatModeOnBlankHome(now)) {
       return;
     }
@@ -1034,6 +1068,7 @@ export function createModelLockController(ctx) {
       ) {
         checkedThisHomeEpoch = true;
       }
+      syncModelLockPending(onBlankHome);
       return;
     }
 
@@ -1048,6 +1083,7 @@ export function createModelLockController(ctx) {
         checkedThisHomeEpoch = true;
       }
     }
+    syncModelLockPending(onBlankHome);
   }
 
   return {
@@ -1059,6 +1095,7 @@ export function createModelLockController(ctx) {
     },
     destroy: () => {
       destroyed = true;
+      state.modelLockPending = false;
       clearTimeout(chatModeVerifyTimer);
       chatModeVerifyTimer = null;
       unsubStorage?.();

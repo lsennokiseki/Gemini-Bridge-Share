@@ -13,10 +13,19 @@ const DEACTIVATED_PATHS_KEY = "gemini_bridge_deactivated_paths_v1";
 const CHAT_PROJECTS_KEY = "gemini_bridge_chat_projects_v1";
 const HOME_PROJECT_KEY = "gemini_bridge_home_project_v1";
 const PROJECT_TAG_PREFIX = "[Gemini Bridge 项目:";
+const SESSION_TAG_PREFIX = "[Gemini Bridge 会话:";
+const SESSION_PATH_RE = /^\/app\/[\w-]{1,160}$/;
 const PROJ_COLOR_COUNT = 8;
 
 export function createChatBindingController(ctx) {
   const { transport, doc, state } = ctx;
+  if (!state.sessionTickets || typeof state.sessionTickets !== "object") {
+    state.sessionTickets = {};
+  }
+  if (!state.sessionTicketInjected || typeof state.sessionTicketInjected !== "object") {
+    state.sessionTicketInjected = {};
+  }
+  const sessionTicketInflight = new Map();
 
   function readLocalProjectAliases() {
     try {
@@ -33,12 +42,21 @@ export function createChatBindingController(ctx) {
     Promise.resolve(transport.getProjectAliases())
       .then((saved) => {
         if (ctx.isDestroyed()) return;
-        if (saved && typeof saved === "object" && Object.keys(saved).length > 0) {
+        if (saved && typeof saved === "object" && !Array.isArray(saved)) {
           projectAliases = { ...saved };
+          try {
+            globalThis.localStorage?.setItem(PROJECT_ALIASES_KEY, JSON.stringify(projectAliases));
+          } catch {}
           ctx.renderTop();
           ctx.renderBottom();
-        } else if (Object.keys(projectAliases).length > 0 && typeof transport.setProjectAliases === "function") {
-          Promise.resolve(transport.setProjectAliases(projectAliases)).catch(() => {});
+        } else if (saved === null || saved === undefined) {
+          if (Object.keys(projectAliases).length > 0) {
+            if (typeof transport.patchProjectAlias === "function") {
+              Promise.resolve(transport.patchProjectAlias({ seed: projectAliases })).catch(() => {});
+            } else if (typeof transport.setProjectAliases === "function") {
+              Promise.resolve(transport.setProjectAliases(projectAliases)).catch(() => {});
+            }
+          }
         }
       })
       .catch(() => {});
@@ -47,6 +65,9 @@ export function createChatBindingController(ctx) {
     unsubProjectAliasesStorage = transport.onProjectAliasesChange((nextMap) => {
       if (ctx.isDestroyed()) return;
       projectAliases = nextMap && typeof nextMap === "object" && !Array.isArray(nextMap) ? { ...nextMap } : {};
+      try {
+        globalThis.localStorage?.setItem(PROJECT_ALIASES_KEY, JSON.stringify(projectAliases));
+      } catch {}
       ctx.renderTop();
       ctx.renderBottom();
     });
@@ -69,7 +90,9 @@ export function createChatBindingController(ctx) {
     } else {
       delete projectAliases[projectId];
     }
-    if (typeof transport.setProjectAliases === "function") {
+    if (typeof transport.patchProjectAlias === "function") {
+      Promise.resolve(transport.patchProjectAlias({ projectId, alias: cleaned })).catch(() => {});
+    } else if (typeof transport.setProjectAliases === "function") {
       Promise.resolve(transport.setProjectAliases({ ...projectAliases })).catch(() => {});
     }
     try {
@@ -114,15 +137,29 @@ export function createChatBindingController(ctx) {
     Promise.resolve(transport.getDeactivatedPaths())
       .then((saved) => {
         if (ctx.isDestroyed()) return;
-        if (Array.isArray(saved) && saved.length > 0) {
+        if (Array.isArray(saved)) {
+          state.userDeactivatedPaths.clear();
           for (const p of saved.slice(-300)) {
             const norm = normalizeDeactivatedChatPath(p);
             if (norm) state.userDeactivatedPaths.add(norm);
           }
+          try {
+            globalThis.localStorage?.setItem(
+              DEACTIVATED_PATHS_KEY,
+              JSON.stringify([...state.userDeactivatedPaths].slice(-300))
+            );
+          } catch {}
           ctx.renderTop();
           ctx.renderBottom();
-        } else if (state.userDeactivatedPaths.size > 0 && typeof transport.setDeactivatedPaths === "function") {
-          Promise.resolve(transport.setDeactivatedPaths([...state.userDeactivatedPaths].slice(-300))).catch(() => {});
+        } else if (saved === null || saved === undefined) {
+          if (state.userDeactivatedPaths.size > 0) {
+            const seed = [...state.userDeactivatedPaths].slice(-300);
+            if (typeof transport.patchDeactivatedPath === "function") {
+              Promise.resolve(transport.patchDeactivatedPath({ seed })).catch(() => {});
+            } else if (typeof transport.setDeactivatedPaths === "function") {
+              Promise.resolve(transport.setDeactivatedPaths(seed)).catch(() => {});
+            }
+          }
         }
       })
       .catch(() => {})
@@ -143,6 +180,12 @@ export function createChatBindingController(ctx) {
           if (norm) state.userDeactivatedPaths.add(norm);
         }
       }
+      try {
+        globalThis.localStorage?.setItem(
+          DEACTIVATED_PATHS_KEY,
+          JSON.stringify([...state.userDeactivatedPaths].slice(-300))
+        );
+      } catch {}
       state.deactivatedPathsReady = true;
       ctx.renderTop();
       ctx.renderBottom();
@@ -164,7 +207,17 @@ export function createChatBindingController(ctx) {
     if (!norm) return;
     if (!state.userDeactivatedPaths.has(norm)) {
       state.userDeactivatedPaths.add(norm);
-      persistDeactivatedPaths();
+      if (typeof transport.patchDeactivatedPath === "function") {
+        try {
+          globalThis.localStorage?.setItem(
+            DEACTIVATED_PATHS_KEY,
+            JSON.stringify([...state.userDeactivatedPaths].slice(-300))
+          );
+        } catch {}
+        Promise.resolve(transport.patchDeactivatedPath({ path: norm, deactivated: true })).catch(() => {});
+      } else {
+        persistDeactivatedPaths();
+      }
     }
   }
 
@@ -172,7 +225,17 @@ export function createChatBindingController(ctx) {
     const norm = normalizeDeactivatedChatPath(pathname);
     if (!norm) return;
     if (state.userDeactivatedPaths.delete(norm)) {
-      persistDeactivatedPaths();
+      if (typeof transport.patchDeactivatedPath === "function") {
+        try {
+          globalThis.localStorage?.setItem(
+            DEACTIVATED_PATHS_KEY,
+            JSON.stringify([...state.userDeactivatedPaths].slice(-300))
+          );
+        } catch {}
+        Promise.resolve(transport.patchDeactivatedPath({ path: norm, deactivated: false })).catch(() => {});
+      } else {
+        persistDeactivatedPaths();
+      }
     }
   }
 
@@ -289,7 +352,14 @@ export function createChatBindingController(ctx) {
     if (norm) {
       if (state.chatProjects[norm] !== pid) {
         state.chatProjects[norm] = pid;
-        persistChatProjects();
+        if (typeof transport.patchChatProject === "function") {
+          try {
+            globalThis.localStorage?.setItem(CHAT_PROJECTS_KEY, JSON.stringify(normalizeChatProjectMap(state.chatProjects)));
+          } catch {}
+          Promise.resolve(transport.patchChatProject({ path: norm, projectId: pid })).catch(() => {});
+        } else {
+          persistChatProjects();
+        }
       }
       if (resetInjected && state.chatProjectInjected[norm] !== pid) {
         delete state.chatProjectInjected[norm];
@@ -360,13 +430,147 @@ export function createChatBindingController(ctx) {
     return false;
   }
 
-  function appendProjectTagToEditor(editor, projectId, { isSwitch = false } = {}) {
-    if (!editor || !projectId) return false;
-    const tagLine = isSwitch
-      ? `${PROJECT_TAG_PREFIX} ${projectId} | 已切换项目，请忽略上文旧项目路径与规则并重新调用 file_access_scope]`
-      : `${PROJECT_TAG_PREFIX} ${projectId}]`;
+  function getNormalizedSessionPath(pathname = location.pathname || "/") {
+    const norm = normalizeDeactivatedChatPath(pathname);
+    return SESSION_PATH_RE.test(norm) ? norm : "";
+  }
+
+  function getActiveSessionConnectionId(dash = state.dashboard) {
+    if (state.selectedConnectionId) return state.selectedConnectionId;
+    const list = Array.isArray(dash?.connections) ? dash.connections : [];
+    return list[0]?.id || "";
+  }
+
+  function getSessionTicketForPath(pathname = location.pathname || "/") {
+    const norm = getNormalizedSessionPath(pathname);
+    if (!norm) return "";
+    const cached = state.sessionTickets?.[norm]?.token;
+    if (typeof cached === "string" && cached) return cached;
+    const dashSess = state.dashboard?.chatSession;
+    if (dashSess && dashSess.path === norm && typeof dashSess.sessionToken === "string" && dashSess.sessionToken) {
+      state.sessionTickets[norm] = {
+        token: dashSess.sessionToken,
+        mode: dashSess.mode || "inherit",
+        revision: dashSess.revision || 1,
+        cid: dashSess.cid || "",
+      };
+      return dashSess.sessionToken;
+    }
+    return "";
+  }
+
+  function getSessionModeForPath(pathname = location.pathname || "/") {
+    const norm = getNormalizedSessionPath(pathname);
+    if (!norm) return "inherit";
+    const dashSess = state.dashboard?.chatSession;
+    if (dashSess && dashSess.path === norm && dashSess.mode) return dashSess.mode;
+    return state.sessionTickets?.[norm]?.mode || "inherit";
+  }
+
+  function detectInjectedTicketFromDom(targetDoc = doc) {
+    if (!targetDoc || typeof targetDoc.querySelectorAll !== "function") return "";
+    const userTurns = targetDoc.querySelectorAll(
+      'user-query, user-query-content, .user-query-container, .query-text, [data-message-author-role="user"]'
+    );
+    let latestTicket = "";
+    const ticketRe = /会话:\s*(GB-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4})/gi;
+    for (const node of userTurns) {
+      if (!node || node.isConnected === false) continue;
+      const txt = String(node.textContent || "");
+      if (!txt.includes("会话:")) continue;
+      ticketRe.lastIndex = 0;
+      let m;
+      while ((m = ticketRe.exec(txt)) !== null) {
+        if (m[1]) latestTicket = m[1].toUpperCase();
+      }
+    }
+    return latestTicket;
+  }
+
+  async function ensureSessionTicketForCurrentPath(options = {}) {
+    const norm = getNormalizedSessionPath(options.pathname ?? location.pathname ?? "/");
+    if (!norm) return null;
+    const dash = state.dashboard;
+    if (!dash?.capabilities?.sessionTickets || typeof transport.getSessionTicket !== "function") {
+      return null;
+    }
+    if (dash.chatSession && dash.chatSession.path === norm && dash.chatSession.sessionToken && !options.force) {
+      const entry = {
+        token: dash.chatSession.sessionToken,
+        mode: dash.chatSession.mode || "inherit",
+        revision: dash.chatSession.revision || 1,
+        cid: dash.chatSession.cid || "",
+      };
+      state.sessionTickets[norm] = entry;
+      return entry;
+    }
+    if (!options.force && state.sessionTickets?.[norm]?.token) {
+      return state.sessionTickets[norm];
+    }
+    const cid = options.cid || getActiveSessionConnectionId(dash);
+    if (!cid) return null;
+    const inflightKey = `${cid}:${norm}`;
+    if (sessionTicketInflight.has(inflightKey)) {
+      return sessionTicketInflight.get(inflightKey);
+    }
+    const req = Promise.resolve(transport.getSessionTicket(cid, norm, Boolean(options.lookupOnly)))
+      .then((res) => {
+        if (ctx.isDestroyed?.()) return null;
+        if (res?.sessionToken) {
+          const entry = {
+            token: res.sessionToken,
+            mode: res.mode || "inherit",
+            revision: res.revision || 1,
+            cid,
+          };
+          state.sessionTickets[norm] = entry;
+          if (state.dashboard) {
+            state.dashboard.chatSession = {
+              cid,
+              path: norm,
+              sessionToken: entry.token,
+              mode: entry.mode,
+              revision: entry.revision,
+            };
+          }
+          ctx.renderTop?.();
+          ctx.renderBottom?.();
+          return entry;
+        }
+        return null;
+      })
+      .catch(() => null)
+      .finally(() => {
+        sessionTicketInflight.delete(inflightKey);
+      });
+    sessionTicketInflight.set(inflightKey, req);
+    return req;
+  }
+
+  function appendProjectTagToEditor(editor, projectId, { isSwitch = false, sessionTicket = "" } = {}) {
+    if (!editor) return false;
+    const pid = typeof projectId === "string" ? projectId.trim() : "";
+    const ticket = typeof sessionTicket === "string" ? sessionTicket.trim() : "";
+    if (!pid && !ticket) return false;
+    let tagLine;
+    if (pid) {
+      if (isSwitch) {
+        tagLine = ticket
+          ? `${PROJECT_TAG_PREFIX} ${pid} | 已切换项目，请忽略上文旧项目路径与规则并重新调用 file_access_scope | 会话: ${ticket}]`
+          : `${PROJECT_TAG_PREFIX} ${pid} | 已切换项目，请忽略上文旧项目路径与规则并重新调用 file_access_scope]`;
+      } else {
+        tagLine = ticket
+          ? `${PROJECT_TAG_PREFIX} ${pid} | 会话: ${ticket}]`
+          : `${PROJECT_TAG_PREFIX} ${pid}]`;
+      }
+    } else {
+      tagLine = `${SESSION_TAG_PREFIX} ${ticket}]`;
+    }
     const curText = getEditorPlainText(editor);
-    if (curText.includes(PROJECT_TAG_PREFIX)) return false;
+    if (curText.includes(PROJECT_TAG_PREFIX) || curText.includes(SESSION_TAG_PREFIX)) return false;
+
+    const hasInsertedTag = (text) =>
+      String(text || "").includes(PROJECT_TAG_PREFIX) || String(text || "").includes(SESSION_TAG_PREFIX);
 
     if (editor.tagName === "TEXTAREA" || editor.tagName === "INPUT") {
       const base = String(editor.value ?? "");
@@ -381,7 +585,7 @@ export function createChatBindingController(ctx) {
         editor.focus?.();
         moveCaretToEnd(editor, doc);
         const ok = doc.execCommand("insertText", false, insertText);
-        if (ok && getEditorPlainText(editor).includes(PROJECT_TAG_PREFIX)) {
+        if (ok && hasInsertedTag(getEditorPlainText(editor))) {
           return true;
         }
       } catch {}
@@ -393,14 +597,14 @@ export function createChatBindingController(ctx) {
       block.appendChild(textNode);
       const inp = makeInputEvent("input", "insertText", insertText);
       if (inp) editor.dispatchEvent(inp);
-      return getEditorPlainText(editor).includes(PROJECT_TAG_PREFIX);
+      return hasInsertedTag(getEditorPlainText(editor));
     } catch {
       return false;
     }
   }
 
   function maybeInjectProjectTagBeforeSend(editor) {
-    if (!editor || !state.dashboard || !Array.isArray(state.dashboard.projects) || state.dashboard.projects.length === 0) {
+    if (!editor || !state.dashboard) {
       return false;
     }
     const curPathNow = location.pathname || "/";
@@ -411,16 +615,19 @@ export function createChatBindingController(ctx) {
     const hasMention = hasConnectorMentionInEditor(editor, ctx.effectiveConnectorName());
     if (!hasMention && !ctx.isConnectorActiveNow()) return false;
 
+    const projects = Array.isArray(state.dashboard.projects) ? state.dashboard.projects : [];
     const bound = isHomeUrlPath(curPathNow) ? getHomeProjectId() : getBoundProjectForPath(curPathNow);
-    const validIds = new Set(state.dashboard.projects.map((p) => p.id));
+    const validIds = new Set(projects.map((p) => p.id));
     const targetProjectId =
-      (state.selectedProjectId && validIds.has(state.selectedProjectId) && state.selectedProjectId) ||
-      (bound && validIds.has(bound) && bound) ||
-      (state.dashboard.projects.find((p) => p.isDefault) ?? state.dashboard.projects[0])?.id ||
-      "";
-    if (!targetProjectId) return false;
+      projects.length > 0
+        ? (state.selectedProjectId && validIds.has(state.selectedProjectId) && state.selectedProjectId) ||
+          (bound && validIds.has(bound) && bound) ||
+          (projects.find((p) => p.isDefault) ?? projects[0])?.id ||
+          ""
+        : "";
 
     if (isHomeUrlPath(curPathNow)) {
+      if (!targetProjectId) return false;
       state.pendingHomeProjectId = targetProjectId;
       state.pendingHomeProjectTransferAt = Date.now();
       return appendProjectTagToEditor(editor, targetProjectId);
@@ -428,22 +635,48 @@ export function createChatBindingController(ctx) {
 
     const norm = normalizeDeactivatedChatPath(curPathNow);
     if (!norm) return false;
-    if (state.chatProjects[norm] !== targetProjectId) {
+    if (targetProjectId && state.chatProjects[norm] !== targetProjectId) {
       state.chatProjects[norm] = targetProjectId;
-      persistChatProjects();
+      if (typeof transport.patchChatProject === "function") {
+        try {
+          globalThis.localStorage?.setItem(CHAT_PROJECTS_KEY, JSON.stringify(normalizeChatProjectMap(state.chatProjects)));
+        } catch {}
+        Promise.resolve(transport.patchChatProject({ path: norm, projectId: targetProjectId })).catch(() => {});
+      } else {
+        persistChatProjects();
+      }
     }
-    if (state.chatProjectInjected[norm] !== targetProjectId) {
+
+    const sessionTicket = getSessionTicketForPath(curPathNow);
+    if (sessionTicket && !state.sessionTicketInjected[norm]) {
+      const domTicket = detectInjectedTicketFromDom(doc);
+      if (domTicket === sessionTicket) {
+        state.sessionTicketInjected[norm] = sessionTicket;
+      }
+    }
+    const needProject = Boolean(targetProjectId && state.chatProjectInjected[norm] !== targetProjectId);
+    const needTicket = Boolean(sessionTicket && state.sessionTicketInjected[norm] !== sessionTicket);
+    if (!needProject && !needTicket) return false;
+
+    let isSwitch = false;
+    if (needProject) {
       const prevInjected = state.chatProjectInjected[norm] || "";
       const domBound = detectBoundProjectFromDom(doc, validIds);
-      const isSwitch = Boolean(
+      isSwitch = Boolean(
         (prevInjected && prevInjected !== targetProjectId) ||
           (domBound && domBound !== targetProjectId) ||
           (!prevInjected && !domBound && hasBridgeHistoryInDom(doc, ctx.effectiveConnectorName?.() || ""))
       );
-      if (appendProjectTagToEditor(editor, targetProjectId, { isSwitch })) {
-        state.chatProjectInjected[norm] = targetProjectId;
-        return true;
-      }
+    }
+    if (
+      appendProjectTagToEditor(editor, needProject ? targetProjectId : "", {
+        isSwitch,
+        sessionTicket: needTicket ? sessionTicket : "",
+      })
+    ) {
+      if (needProject) state.chatProjectInjected[norm] = targetProjectId;
+      if (needTicket) state.sessionTicketInjected[norm] = sessionTicket;
+      return true;
     }
     return false;
   }
@@ -501,8 +734,9 @@ export function createChatBindingController(ctx) {
     let workingText = String(rawText || "");
     if (!workingText.trim()) return null;
 
-    // 剥离 @[连接名] 与项目标签本身，避免“Gemini Bridge”误撞名为“GeminiBridge”的项目
+    // 剥离 @[连接名] 与项目/会话标签本身，避免“Gemini Bridge”误撞名为“GeminiBridge”的项目
     workingText = workingText.replace(/\[Gemini Bridge 项目:[^\]]*\]/gi, " ");
+    workingText = workingText.replace(/\[Gemini Bridge 会话:[^\]]*\]/gi, " ");
     const normConn = normalizeConnectorName(connectorName).trim();
     if (normConn) {
       const connEsc = escapeRegExp(normConn);
@@ -629,14 +863,22 @@ export function createChatBindingController(ctx) {
     Promise.resolve(transport.getChatProjects())
       .then((saved) => {
         if (ctx.isDestroyed()) return;
-        const normalized = normalizeChatProjectMap(saved);
-        if (Object.keys(normalized).length > 0) {
-          state.chatProjects = { ...state.chatProjects, ...normalized };
+        if (saved && typeof saved === "object" && !Array.isArray(saved)) {
+          state.chatProjects = normalizeChatProjectMap(saved);
+          try {
+            globalThis.localStorage?.setItem(CHAT_PROJECTS_KEY, JSON.stringify(state.chatProjects));
+          } catch {}
           if (applyBoundProjectForCurrentPath()) {
             ctx.renderAll();
           }
-        } else if (Object.keys(state.chatProjects).length > 0 && typeof transport.setChatProjects === "function") {
-          Promise.resolve(transport.setChatProjects(state.chatProjects)).catch(() => {});
+        } else if (saved === null || saved === undefined) {
+          if (Object.keys(state.chatProjects).length > 0) {
+            if (typeof transport.patchChatProject === "function") {
+              Promise.resolve(transport.patchChatProject({ seed: state.chatProjects })).catch(() => {});
+            } else if (typeof transport.setChatProjects === "function") {
+              Promise.resolve(transport.setChatProjects(state.chatProjects)).catch(() => {});
+            }
+          }
         }
       })
       .catch(() => {})
@@ -651,6 +893,9 @@ export function createChatBindingController(ctx) {
     unsubChatProjectsStorage = transport.onChatProjectsChange((nextMap) => {
       if (ctx.isDestroyed()) return;
       state.chatProjects = normalizeChatProjectMap(nextMap);
+      try {
+        globalThis.localStorage?.setItem(CHAT_PROJECTS_KEY, JSON.stringify(state.chatProjects));
+      } catch {}
       state.chatProjectsReady = true;
       if (applyBoundProjectForCurrentPath()) {
         ctx.renderAll();
@@ -707,6 +952,11 @@ export function createChatBindingController(ctx) {
     setProjectAlias,
     getProjectColorIndex,
     normalizeDeactivatedChatPath,
+    getNormalizedSessionPath,
+    getActiveSessionConnectionId,
+    getSessionTicketForPath,
+    getSessionModeForPath,
+    ensureSessionTicketForCurrentPath,
     isChatPathDeactivated,
     markChatPathDeactivated,
     unmarkChatPathDeactivated,

@@ -312,6 +312,7 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
             write_json(runtime, {
                 "port": port, "origin": origin, "nonce": nonce,
                 "authMode": auth_mode, "mcpPath": mcp_path,
+                "pid": os.getpid(),
             })
             if on_ready is not None:
                 on_ready(origin, service, mcp_path, auth_mode)
@@ -327,10 +328,24 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
                     service.should_exit = True
 
                 threading.Thread(target=watch_stop, daemon=True).start()
+            sentinel = directory / "logs" / f".graceful-stop-{os.getpid()}"
+            sentinel.unlink(missing_ok=True)
+            graceful_done = threading.Event()
+
+            def watch_graceful_stop():
+                while not graceful_done.wait(0.2):
+                    if sentinel.exists():
+                        sentinel.unlink(missing_ok=True)
+                        service.should_exit = True
+                        break
+
+            threading.Thread(target=watch_graceful_stop, daemon=True).start()
             try:
                 print(f"MCP endpoint: {origin}{mcp_path}", flush=True)
                 service.run(sockets=[listener])
             finally:
+                graceful_done.set()
+                sentinel.unlink(missing_ok=True)
                 runtime.unlink(missing_ok=True)
 
 

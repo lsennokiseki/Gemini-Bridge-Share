@@ -2,6 +2,7 @@
 import asyncio
 import contextlib
 import hmac
+import json
 import logging
 import shutil
 import sys
@@ -9,6 +10,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import uvicorn
+from mcp.server.auth.middleware.bearer_auth import RequireAuthMiddleware
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -18,6 +20,7 @@ from .workspace_admin import WorkspaceAdmin
 from .settings import write_json
 from .antigravity_sessions import add_antigravity_tools
 from .command_runtime import register_commands
+from .file_cards import FILE_CARD_INSTRUCTIONS, FileCards
 from .files import add_file_tools, make_download_handler, make_upload_handler
 from .git_tools import add_git_tools
 from .local_runtime import reap_dead_dirs
@@ -58,11 +61,12 @@ SERVER_INSTRUCTIONS = (
     "If `file_access_scope` returns `instruction_contents` (such as `AGENTS.md` or `GEMINI.md`), "
     "treat them as the active project's authoritative rules and follow them strictly. "
     "Use `search_files`, `list_directory`, `read_lines`, `read_project_files`, and `read_file` to read local code; "
+    "for large source or markdown files, prefer `read_lines(path=..., symbol=\"__outline__\")` first and then `symbol=\"<name>\"` to jump directly to a symbol or section; "
     "before reading `.json`, `.jsonl`, `.txt`, `.csv`, or log files, check `bytes` via `list_directory`. "
     "For any file larger than 160 KiB, NEVER bulk-read it into chat via repeated `read_file` calls "
     "(which can overflow cloud thinking and hang the response); instead, use `run_command` with a short Python "
     "script to inspect schema/keys or slice small batches (keep stdout concise), and write outputs to disk incrementally. "
-    "prefer `apply_patch` for targeted edits or `write_file` to create/replace files; "
+    "prefer `apply_patch` for targeted edits (pass `check_syntax=true` on `.py`/`.json` files for in-memory validation before writing) or `write_file` to create/replace files; "
     "use `git_read` / `git_exec` for local Git repositories; and use `run_command` / `run_task` for local commands. "
     "COMMAND LENGTH RULE: `run_command` has a 12,000-char limit on `command`; NEVER embed long multi-line scripts inline in `run_command`—"
     "instead, write the script to a file via `write_file` first and then execute it with `run_command`. "
@@ -83,7 +87,11 @@ SERVER_INSTRUCTIONS = (
     "reveal them in their file manager with one click. "
     "When the user asks to look up, summarize, or continue a previous Antigravity session/conversation "
     "(例如「查反重力会话」「总结之前在 Antigravity 聊过的某某会话」), call `search_antigravity_sessions` first "
-    "to locate the matching `conversation_id`, then call `read_antigravity_session` to extract its dialogue and artifacts."
+    "to locate the matching `conversation_id`, then call `read_antigravity_session` to extract its dialogue and artifacts.\n"
+    "SESSION & OWNER NOTES (会话票据与中途插话):\n"
+    "- 若用户消息标签含 `会话: GB-XXXX-XXXX-XXXX`，后续所有工具调用均原样传入 `session_id` 参数；\n"
+    "- 若工具返回含 `_owner_messages`，按其中最新用户补充/转向指令调整后续动作；若含 `interrupted_by_owner: true`，本次写/命令已被叫停，先响应新指令；\n"
+    "- 严禁为等待用户插话而空转轮询工具。"
 )
 
 
@@ -99,10 +107,11 @@ _RTK_INSTRUCTIONS = (
 
 
 def _build_server_instructions() -> str:
-    """Return server instructions, appending RTK guidance only when rtk is on PATH."""
+    """Return server instructions, appending file-card and optional RTK guidance."""
+    text = SERVER_INSTRUCTIONS + "\n" + FILE_CARD_INSTRUCTIONS
     if shutil.which("rtk"):
-        return SERVER_INSTRUCTIONS + _RTK_INSTRUCTIONS
-    return SERVER_INSTRUCTIONS
+        return text + _RTK_INSTRUCTIONS
+    return text
 
 
 class _SecretUrlAuthMiddleware(BaseHTTPMiddleware):
@@ -130,6 +139,54 @@ class _SecretUrlAuthMiddleware(BaseHTTPMiddleware):
             finally:
                 secret_url_subject.reset(ctx_token)
         return await call_next(request)
+
+
+def _install_stateless_get_guard(app, path: str):
+    """Return 405 JSON-RPC for stateless GET requests on the MCP endpoint inside auth middleware."""
+    body = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "error": {
+                "code": -32000,
+                "message": "Method Not Allowed: use POST for stateless MCP requests.",
+            },
+            "id": None,
+        }
+    ).encode("utf-8")
+    headers = [
+        (b"content-type", b"application/json"),
+        (b"allow", b"POST"),
+        (b"cache-control", b"no-store"),
+        (b"content-length", str(len(body)).encode("ascii")),
+    ]
+
+    def _wrap(inner):
+        async def _guard(scope, receive, send):
+            if scope.get("type") == "http" and scope.get("method") == "GET":
+                await send({
+                    "type": "http.response.start",
+                    "status": 405,
+                    "headers": headers,
+                })
+                await send({
+                    "type": "http.response.body",
+                    "body": body,
+                    "more_body": False,
+                })
+                return
+            await inner(scope, receive, send)
+
+        return _guard
+
+    for route in getattr(app, "routes", ()):
+        if getattr(route, "path", None) != path:
+            continue
+        if isinstance(route.app, RequireAuthMiddleware):
+            route.app.app = _wrap(route.app.app)
+        else:
+            route.app = _wrap(route.app)
+        return True
+    return False
 
 
 def build_app(state, port, origin, *, power=False, plugins=None, nonce, auth_mode="oauth", secret_token=None):
@@ -190,12 +247,16 @@ def build_app(state, port, origin, *, power=False, plugins=None, nonce, auth_mod
     tasks = add_task_tools(mcp, projects, state)
     add_git_tools(mcp, root, state, projects)
     add_antigravity_tools(mcp)
-    add_handoff_tools(mcp, projects)
+    add_handoff_tools(mcp, projects, state_dir=state)
     extensions = PluginContext(mcp, projects, state, auth)
     register_commands(extensions)
     extensions.capabilities["command"] = True
+    extensions.capabilities["sessionTickets"] = True
+    extensions.capabilities["sessionModes"] = True
+    extensions.capabilities["ownerNotes"] = True
     extensions.load(plugins)
     permissions = Permissions(mcp, projects, auth, state / "control.sqlite3", extensions)
+    permissions.file_cards = FileCards(permissions.store, origin)
     if power:
         if not sys.platform.startswith("linux"):
             raise ValueError("Power control requires Linux logind.")
@@ -225,12 +286,20 @@ def build_app(state, port, origin, *, power=False, plugins=None, nonce, auth_mod
         })
 
     app = mcp.streamable_http_app()
+    _install_stateless_get_guard(app, mcp.settings.streamable_http_path)
     if auth_mode == "secret-url" and active_secret and secret_cid:
         app.add_middleware(_SecretUrlAuthMiddleware, secret=active_secret, connection_id=secret_cid)
     permissions.attach(app)
     original_lifespan = app.router.lifespan_context
 
-    admin = WorkspaceAdmin(projects, permissions.store, origin, state / "projects.json", write_json)
+    admin = WorkspaceAdmin(
+        projects,
+        permissions.store,
+        origin,
+        state / "projects.json",
+        write_json,
+        file_cards=permissions.file_cards,
+    )
 
     async def cleanup():
         while True:
@@ -270,5 +339,5 @@ def server(state, port, origin, *, power=False, plugins=None, nonce, auth_mode="
     )
     return uvicorn.Server(uvicorn.Config(
         app, host="127.0.0.1", port=port, access_log=False,
-        proxy_headers=False, timeout_graceful_shutdown=3,
+        proxy_headers=False, timeout_graceful_shutdown=5,
     ))

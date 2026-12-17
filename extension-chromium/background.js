@@ -3,15 +3,22 @@
 
 import {
   addWorkspace,
+  cancelNote,
   pickWorkspaceFolder,
+  resolveFileCard,
+  revealFileCard,
   revealPath,
   decideApproval,
+  enqueueNote,
   getDashboard,
+  getSessionTicket,
   listActivity,
   listApprovals,
+  saveDebugBundle,
   saveDomSnapshot,
   saveProjectPolicy,
   setBridgePaused,
+  setSessionMode,
   stopCall,
 } from "./api.js";
 
@@ -19,30 +26,160 @@ const ext = globalThis.browser ?? globalThis.chrome;
 const CHANNEL = "gemini-bridge-v1";
 const ALLOWED_ORIGIN = "https://gemini.google.com";
 const DASHBOARD_CACHE_TTL_MS = 450;
+const PROJECT_ALIASES_KEY = "gb_project_aliases_v1";
+const DEACTIVATED_PATHS_KEY = "gemini_bridge_deactivated_paths_v1";
+const CHAT_PROJECTS_KEY = "gemini_bridge_chat_projects_v1";
 
-let dashboardCache = null; // { at: number, data: object }
-let dashboardInflight = null;
+const storageQueues = new Map();
+
+function enqueueStorageKey(key, fn) {
+  const prev = storageQueues.get(key) || Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  const settled = next.finally(() => {
+    if (storageQueues.get(key) === settled) storageQueues.delete(key);
+  });
+  storageQueues.set(key, settled);
+  return next;
+}
+
+function normalizeChatPath(pathname) {
+  if (typeof pathname !== "string") return "";
+  const trimmed = pathname.trim();
+  if (!trimmed.startsWith("/") || trimmed === "/" || trimmed === "/app" || /^\/u\/\d+\/?$/.test(trimmed) || /^\/u\/\d+\/app\/?$/.test(trimmed)) {
+    return "";
+  }
+  const m = trimmed.match(/^\/(?:u\/\d+\/)?app\/([^/?#]+)/);
+  if (m && m[1]) return `/app/${m[1]}`;
+  return trimmed;
+}
+
+function normalizeChatProjectEntries(raw, target = {}) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return target;
+  for (const [k, v] of Object.entries(raw).slice(-200)) {
+    const norm = normalizeChatPath(k);
+    const pid = typeof v === "string" ? v.trim() : "";
+    if (norm && pid) target[norm] = pid;
+  }
+  return target;
+}
+
+export function patchStorageChatProject(patch = {}, storageArea = ext?.storage?.local) {
+  if (!storageArea?.get || !storageArea?.set) {
+    return Promise.reject(Object.assign(new Error("storage unavailable"), { code: "unsupported" }));
+  }
+  return enqueueStorageKey(CHAT_PROJECTS_KEY, async () => {
+    const res = await storageArea.get(CHAT_PROJECTS_KEY);
+    const current = res?.[CHAT_PROJECTS_KEY];
+    const map = {};
+    if (current === undefined || current === null) {
+      normalizeChatProjectEntries(patch?.seed, map);
+    } else {
+      normalizeChatProjectEntries(current, map);
+    }
+    const norm = normalizeChatPath(patch?.path);
+    if (norm) {
+      if (patch?.remove) {
+        delete map[norm];
+      } else if (typeof patch?.projectId === "string" && patch.projectId.trim()) {
+        delete map[norm];
+        map[norm] = patch.projectId.trim();
+      }
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(map).slice(-200)) {
+      out[k] = v;
+    }
+    await storageArea.set({ [CHAT_PROJECTS_KEY]: out });
+    return out;
+  });
+}
+
+export function patchStorageDeactivatedPath(patch = {}, storageArea = ext?.storage?.local) {
+  if (!storageArea?.get || !storageArea?.set) {
+    return Promise.reject(Object.assign(new Error("storage unavailable"), { code: "unsupported" }));
+  }
+  return enqueueStorageKey(DEACTIVATED_PATHS_KEY, async () => {
+    const res = await storageArea.get(DEACTIVATED_PATHS_KEY);
+    const current = res?.[DEACTIVATED_PATHS_KEY];
+    const set = new Set();
+    const source = current === undefined || current === null ? patch?.seed : current;
+    if (Array.isArray(source)) {
+      for (const p of source.slice(-300)) {
+        const norm = normalizeChatPath(p);
+        if (norm) set.add(norm);
+      }
+    }
+    const norm = normalizeChatPath(patch?.path);
+    if (norm) {
+      if (patch?.deactivated) {
+        set.add(norm);
+      } else {
+        set.delete(norm);
+      }
+    }
+    const out = [...set].slice(-300);
+    await storageArea.set({ [DEACTIVATED_PATHS_KEY]: out });
+    return out;
+  });
+}
+
+export function patchStorageProjectAlias(patch = {}, storageArea = ext?.storage?.local) {
+  if (!storageArea?.get || !storageArea?.set) {
+    return Promise.reject(Object.assign(new Error("storage unavailable"), { code: "unsupported" }));
+  }
+  return enqueueStorageKey(PROJECT_ALIASES_KEY, async () => {
+    const res = await storageArea.get(PROJECT_ALIASES_KEY);
+    const current = res?.[PROJECT_ALIASES_KEY];
+    const map = {};
+    const source = current === undefined || current === null ? patch?.seed : current;
+    if (source && typeof source === "object" && !Array.isArray(source)) {
+      for (const [k, v] of Object.entries(source)) {
+        const pid = typeof k === "string" ? k.trim() : "";
+        const alias = typeof v === "string" ? v.trim() : "";
+        if (pid && alias) map[pid] = alias;
+      }
+    }
+    const pid = typeof patch?.projectId === "string" ? patch.projectId.trim() : "";
+    if (pid) {
+      const cleaned = typeof patch?.alias === "string" ? patch.alias.trim() : "";
+      if (cleaned) {
+        map[pid] = cleaned;
+      } else {
+        delete map[pid];
+      }
+    }
+    await storageArea.set({ [PROJECT_ALIASES_KEY]: map });
+    return map;
+  });
+}
+
+const dashboardCaches = new Map(); // chatPathKey -> { at: number, data: object }
+const dashboardInflights = new Map(); // chatPathKey -> Promise
 let approvalsInflight = null;
 let activityHeadInflight = null;
 
 function invalidateDashboardCache() {
-  dashboardCache = null;
+  dashboardCaches.clear();
 }
 
-function getDashboardCoalesced() {
-  if (dashboardCache && Date.now() - dashboardCache.at < DASHBOARD_CACHE_TTL_MS) {
-    return Promise.resolve(dashboardCache.data);
+function getDashboardCoalesced(chatPath = null) {
+  const key = typeof chatPath === "string" && chatPath ? chatPath : "";
+  const cached = dashboardCaches.get(key);
+  if (cached && Date.now() - cached.at < DASHBOARD_CACHE_TTL_MS) {
+    return Promise.resolve(cached.data);
   }
-  if (dashboardInflight) return dashboardInflight;
-  dashboardInflight = getDashboard()
+  const inflight = dashboardInflights.get(key);
+  if (inflight) return inflight;
+  const req = getDashboard(key || null)
     .then((data) => {
-      dashboardCache = { at: Date.now(), data };
+      dashboardCaches.set(key, { at: Date.now(), data });
       return data;
     })
     .finally(() => {
-      dashboardInflight = null;
+      if (dashboardInflights.get(key) === req) dashboardInflights.delete(key);
     });
-  return dashboardInflight;
+  dashboardInflights.set(key, req);
+  return req;
 }
 
 function listApprovalsCoalesced() {
@@ -122,9 +259,31 @@ async function handleOperation(message, sender) {
   const op = message?.op;
   switch (op) {
     case "dashboard.get":
-      return getDashboardCoalesced();
+      return getDashboardCoalesced(message.chatPath ?? null);
+    case "session.ticket":
+      if (!message.lookupOnly) invalidateDashboardCache();
+      return getSessionTicket(message.cid, message.path, Boolean(message.lookupOnly));
+    case "session.mode":
+      invalidateDashboardCache();
+      return setSessionMode(message.cid, message.path, message.mode);
+    case "notes.enqueue":
+      invalidateDashboardCache();
+      return enqueueNote({
+        text: message.text,
+        mode: message.mode,
+        scope: message.scope,
+        cid: message.cid,
+        sessionPath: message.sessionPath,
+      });
+    case "notes.cancel":
+      invalidateDashboardCache();
+      return cancelNote(message.id);
     case "path.reveal":
       return revealPath(message.path, message.projectId);
+    case "fileCards.resolve":
+      return resolveFileCard(message.fileRef, message.chatPath);
+    case "fileCards.reveal":
+      return revealFileCard(message.fileRef, message.chatPath);
     case "projects.add":
       invalidateDashboardCache();
       return addWorkspace(message.path, message.name, message.makeDefault);
@@ -148,8 +307,16 @@ async function handleOperation(message, sender) {
       return setBridgePaused(Boolean(message.paused));
     case "dom.snapshot":
       return saveDomSnapshot(message.snapshot);
+    case "debug.bundle":
+      return saveDebugBundle(message.snapshot);
     case "usage.fetch":
       return fetchUsagePageText(message.url);
+    case "storage.patchChatProject":
+      return patchStorageChatProject(message);
+    case "storage.patchDeactivatedPath":
+      return patchStorageDeactivatedPath(message);
+    case "storage.patchProjectAlias":
+      return patchStorageProjectAlias(message);
     case "sidebar.open":
       if (ext?.sidebarAction?.open) {
         await ext.sidebarAction.open();

@@ -2,25 +2,36 @@ import asyncio
 import bisect
 import difflib
 import hashlib
+import json
 import os
 import re
 import stat
 import tempfile
 import threading
+import warnings
 from pathlib import Path
 from typing import Annotated
 
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
+from .code_outline import MAX_OUTLINE_SYMBOLS, OUTLINE_SENTINEL, extract_outline, resolve_symbol_range
 from .platform_files import open_read, set_file_mode, pin_parents
 from .files import commit_temp_file, prepare_write_target
+from .secret_redactor import assert_no_introduced_redactions
 from .undo_store import capture_snapshot
 
 
 MAX_FILE = 8 * 1024 * 1024
 RESPONSE_LIMIT = 48_000
 _writers = threading.Lock()
+
+_HINT_MAX_FILE_CHARS = 512_000
+_HINT_MAX_FILE_LINES = 4000
+_HINT_MAX_NEEDLE_CHARS = 8192
+_HINT_MAX_NEEDLE_LINES = 80
+_HINT_MAX_CANDIDATES = 800
+_HINT_MIN_RATIO = 0.55
 
 
 def read_text(path):
@@ -44,6 +55,71 @@ class FilePage(BaseModel, extra="forbid"):
     path: str
     start_line: Annotated[int, Field(ge=1)] = 1
     max_lines: Annotated[int, Field(ge=1, le=400)] = 100
+    symbol: Annotated[str | None, Field(max_length=160)] = None
+
+
+_LINE_KEEPENDS_RE = re.compile(r"[^\n]*\n|[^\n]+")
+
+
+def _slice_lines_from_text(path, sha, text, start, count):
+    all_lines = _LINE_KEEPENDS_RE.findall(text) if text else []
+    total_lines = len(all_lines)
+    if start > total_lines + 1:
+        raise ValueError(f"File has {total_lines} lines; first line is 1.")
+    page = []
+    size = 0
+    end_idx = min(total_lines, start - 1 + count)
+    for line in all_lines[start - 1 : end_idx]:
+        if size + len(line) > RESPONSE_LIMIT:
+            if not page:
+                raise ValueError("Line exceeds response limit; use read_file with byte offsets.")
+            break
+        page.append(line)
+        size += len(line)
+    following = start + len(page)
+    return {
+        "path": str(path),
+        "sha256": sha,
+        "start_line": start,
+        "total_lines": total_lines,
+        "text": "".join(page),
+        "next_line": following if following <= total_lines else None,
+    }
+
+
+def read_symbol_at(path, symbol, max_lines):
+    sym = symbol.strip()
+    sha, text = read_text(path)
+    if sym == OUTLINE_SENTINEL:
+        all_lines = _LINE_KEEPENDS_RE.findall(text) if text else []
+        cap = min(max(max_lines, 1), MAX_OUTLINE_SYMBOLS)
+        outline = extract_outline(path, text, max_symbols=cap)
+        payload = {
+            "path": str(path),
+            "sha256": sha,
+            "total_lines": len(all_lines),
+            "mode": "outline",
+            "parser": outline["parser"],
+            "symbols": list(outline["symbols"]),
+            "truncated": bool(outline["truncated"]),
+        }
+        outline_limit = 44_000
+        while len(json.dumps(payload, ensure_ascii=False)) > outline_limit and payload["symbols"]:
+            payload["symbols"].pop()
+            payload["truncated"] = True
+        return payload
+    hit = resolve_symbol_range(path, text, sym)
+    s_start = int(hit["start_line"])
+    s_end = hit["end_line"]
+    want = min(max_lines, int(s_end) - s_start + 1) if s_end is not None else max_lines
+    page = _slice_lines_from_text(path, sha, text, s_start, want)
+    page["symbol"] = {
+        "name": hit["name"],
+        "kind": hit["kind"],
+        "start_line": s_start,
+        "end_line": s_end,
+    }
+    return page
 
 
 def lines_at(path, start, count):
@@ -87,6 +163,92 @@ def _unique_in_range(pattern, text, beg, end):
     if second and second.start() < end:
         return False
     return first
+
+
+def _find_closest_patch_hint(
+    original: str,
+    needle: str,
+    *,
+    start_line: int | None = None,
+) -> str:
+    """Return a bounded fuzzy-match hint when old_text is not found, or '' if skipped/no close match."""
+    if (
+        not original
+        or not needle
+        or len(original) > _HINT_MAX_FILE_CHARS
+        or len(needle) > _HINT_MAX_NEEDLE_CHARS
+    ):
+        return ""
+    file_lines = original.splitlines()
+    needle_lines = needle.splitlines()
+    if (
+        not file_lines
+        or not needle_lines
+        or len(file_lines) > _HINT_MAX_FILE_LINES
+        or len(needle_lines) > _HINT_MAX_NEEDLE_LINES
+    ):
+        return ""
+    norm_needle = "\n".join(ln.strip() for ln in needle_lines)
+    if not norm_needle.strip():
+        return ""
+
+    win = len(needle_lines)
+    max_start = max(0, len(file_lines) - win)
+    candidates: list[int] = []
+    seen: set[int] = set()
+
+    def _add(idx: int) -> None:
+        if 0 <= idx <= max_start and idx not in seen and len(candidates) < _HINT_MAX_CANDIDATES:
+            seen.add(idx)
+            candidates.append(idx)
+
+    if start_line is not None:
+        anchor = max(0, min(max_start, start_line - 1))
+        lo = max(0, anchor - 60)
+        hi = min(max_start, anchor + 60)
+        for idx in range(lo, hi + 1):
+            _add(idx)
+
+    first_sig = next((ln.strip() for ln in needle_lines if ln.strip()), "")[:24]
+    if first_sig and len(candidates) < _HINT_MAX_CANDIDATES:
+        for idx in range(max_start + 1):
+            if first_sig in file_lines[idx]:
+                _add(idx)
+                if len(candidates) >= _HINT_MAX_CANDIDATES:
+                    break
+
+    remaining = _HINT_MAX_CANDIDATES - len(candidates)
+    if remaining > 0:
+        total = max_start + 1
+        step = max(1, total // remaining)
+        for idx in range(0, total, step):
+            _add(idx)
+            if len(candidates) >= _HINT_MAX_CANDIDATES:
+                break
+
+    stripped_lines = [ln.strip() for ln in file_lines]
+    best_ratio = 0.0
+    best_start = -1
+    for idx in candidates:
+        chunk = "\n".join(stripped_lines[idx : idx + win])
+        ratio = difflib.SequenceMatcher(None, norm_needle, chunk, autojunk=False).ratio()
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_start = idx
+
+    if best_start < 0 or best_ratio < _HINT_MIN_RATIO:
+        return ""
+
+    end_line = min(len(file_lines), best_start + win)
+    preview_end = min(end_line, best_start + 6)
+    preview = "\n".join(
+        f"L{lineno}: {file_lines[lineno - 1][:120]}"
+        for lineno in range(best_start + 1, preview_end + 1)
+    )
+    if len(preview) > 420:
+        preview = preview[:417] + "..."
+    pct = int(round(best_ratio * 100))
+    return f" Closest match near L{best_start + 1}-L{end_line} ({pct}% similar):\n{preview}"
 
 
 def _find_edit_match(original, offsets, needle, start_line, edit_index):
@@ -144,13 +306,19 @@ def _find_edit_match(original, offsets, needle, start_line, edit_index):
         raise ValueError(f"Edit {edit_index}: start_line outside document.")
     if whole_hit is False or ws_hit is False:
         raise ValueError(f"Edit {edit_index}: old_text is ambiguous; include context or a start_line.")
-    raise ValueError(f"Edit {edit_index}: old_text does not match; read_lines again.")
+    hint = _find_closest_patch_hint(original, needle, start_line=start_line)
+    raise ValueError(f"Edit {edit_index}: old_text does not match; read_lines again.{hint}")
 
 
-def make_edit(original, edits):
+def make_edit(original, edits, *, target_path: Path | str | None = None):
     offsets = [0] + [m.end() for m in re.finditer("\n", original)]
     spans = []
     for i, edit in enumerate(edits, 1):
+        assert_no_introduced_redactions(
+            edit.new_text,
+            old_text=edit.old_text,
+            target_path=target_path,
+        )
         needle = edit.old_text.replace("\r\n", "\n")
         match = _find_edit_match(original, offsets, needle, edit.start_line, i)
         # Preserve the local newline convention even when the client supplied LF.
@@ -177,12 +345,44 @@ def unified(before, after, name):
     return "".join(pieces)
 
 
-def patch_at(path, name, expected, edits, dry_run, *, undo_ctx=None):
+def validate_syntax_memory(path: Path | str, text: str) -> str:
+    """Zero-subprocess in-memory syntax check for .py/.pyi and .json files.
+    Returns 'passed' if checked and valid, 'skipped' for unsupported extensions.
+    Raises ValueError with line/column diagnostics on syntax error.
+    """
+    p = Path(path)
+    ext = p.suffix.lower()
+    clean = text.lstrip("\ufeff")
+    if ext in (".py", ".pyi"):
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                compile(clean, str(p), "exec")
+        except (SyntaxError, ValueError) as exc:
+            lineno = getattr(exc, "lineno", None) or "?"
+            msg = getattr(exc, "msg", None) or str(exc)
+            raise ValueError(
+                f"Syntax check failed in {p.name} (line {lineno}): {msg}. Nothing was written."
+            ) from exc
+        return "passed"
+    if ext == ".json":
+        try:
+            json.loads(clean)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"JSON syntax check failed in {p.name} (line {exc.lineno}, col {exc.colno}): {exc.msg}. Nothing was written."
+            ) from exc
+        return "passed"
+    return "skipped"
+
+
+def patch_at(path, name, expected, edits, dry_run, *, undo_ctx=None, check_syntax: bool = False):
     with _writers, pin_parents(path):
         sha, before = read_text(path)
         if sha != expected:
             raise ValueError(f"Stale sha256. Current sha256={sha}; re-read before editing.")
-        after = make_edit(before, edits)
+        after = make_edit(before, edits, target_path=path)
+        syntax_status = validate_syntax_memory(path, after) if check_syntax else "disabled"
         data = after.encode()
         if len(data) > MAX_FILE:
             raise ValueError("Result would exceed the 8 MiB project text limit.")
@@ -209,7 +409,7 @@ def patch_at(path, name, expected, edits, dry_run, *, undo_ctx=None):
             finally:
                 Path(tmp).unlink(missing_ok=True)
     return {"path": str(path), "before_sha256": sha, "after_sha256": hashlib.sha256(data).hexdigest(),
-            "changed": changed, "written": changed and not dry_run,
+            "changed": changed, "written": changed and not dry_run, "syntax_check": syntax_status,
             "diff": diff[:RESPONSE_LIMIT], "diff_truncated": len(diff) > RESPONSE_LIMIT}
 
 
@@ -218,7 +418,11 @@ def _read_batch(projects, files, project, worktree):
     results = []
     for item in files:
         try:
-            page = lines_at(projects.path(checkout, item.path), item.start_line, item.max_lines)
+            target = projects.path(checkout, item.path)
+            if item.symbol and item.symbol.strip():
+                page = read_symbol_at(target, item.symbol, item.max_lines)
+            else:
+                page = lines_at(target, item.start_line, item.max_lines)
             results.append({"requested_path": item.path, "ok": True, **page})
         except (OSError, ValueError, UnicodeError) as exc:
             results.append({"requested_path": item.path, "ok": False, "error": str(exc)})
@@ -227,16 +431,20 @@ def _read_batch(projects, files, project, worktree):
 
 def add_edit_tools(mcp, projects, *, state_dir=None):
     def _read_lines_sync(path: str, start_line: int, max_lines: int,
-                         project: str | None, worktree: str | None) -> dict:
+                         symbol: str | None, project: str | None, worktree: str | None) -> dict:
         _, _, checkout = projects.select(project, worktree)
-        return lines_at(projects.path(checkout, path), start_line, max_lines)
+        target = projects.path(checkout, path)
+        if symbol and symbol.strip():
+            return read_symbol_at(target, symbol, max_lines)
+        return lines_at(target, start_line, max_lines)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     async def read_lines(path: str, start_line: Annotated[int, Field(ge=1)] = 1,
                          max_lines: Annotated[int, Field(ge=1, le=400)] = 100,
+                         symbol: Annotated[str | None, Field(max_length=160)] = None,
                          project: str | None = None, worktree: str | None = None) -> dict:
-        """Read numbered lines (1-based) of a local UTF-8 source/project file (按行号读取本机项目代码/文本文件). Returns exact text, next_line and whole-file sha256 for apply_patch."""
-        return await asyncio.to_thread(_read_lines_sync, path, start_line, max_lines, project, worktree)
+        """Read numbered lines (1-based) of a local UTF-8 source/project file (按行号读取本机项目代码/文本文件). Returns exact text, next_line and whole-file sha256 for apply_patch. Pass symbol="__outline__" for a file symbol/heading outline, or a symbol name to jump directly to its definition."""
+        return await asyncio.to_thread(_read_lines_sync, path, start_line, max_lines, symbol, project, worktree)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     async def read_project_files(
@@ -247,7 +455,8 @@ def add_edit_tools(mcp, projects, *, state_dir=None):
         return await asyncio.to_thread(_read_batch, projects, files, project, worktree)
 
     def _apply_patch_sync(path: str, expected_sha256: str, edits: list[Edit],
-                          dry_run: bool, project: str | None, worktree: str | None) -> dict:
+                          dry_run: bool, check_syntax: bool,
+                          project: str | None, worktree: str | None) -> dict:
         proj_id, _, checkout = projects.select(project, worktree)
         dest = projects.path(checkout, path)
         undo_ctx = (
@@ -255,11 +464,20 @@ def add_edit_tools(mcp, projects, *, state_dir=None):
             if state_dir is not None
             else None
         )
-        return patch_at(dest, str(dest.relative_to(checkout)), expected_sha256, edits, dry_run, undo_ctx=undo_ctx)
+        return patch_at(
+            dest,
+            str(dest.relative_to(checkout)),
+            expected_sha256,
+            edits,
+            dry_run,
+            undo_ctx=undo_ctx,
+            check_syntax=check_syntax,
+        )
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     async def apply_patch(path: str, expected_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")],
                           edits: Annotated[list[Edit], Field(min_length=1, max_length=24)],
-                          dry_run: bool = False, project: str | None = None, worktree: str | None = None) -> dict:
-        """Edit an existing local project file by replacing exact old_text with new_text (精准修改本机代码/项目文件，优先使用，会弹出本机 Diff 审批); all edits refer to the original. Rejects stale hashes, ambiguous or overlapping matches. Optional start_line disambiguates; dry_run previews the unified diff."""
-        return await asyncio.to_thread(_apply_patch_sync, path, expected_sha256, edits, dry_run, project, worktree)
+                          dry_run: bool = False, check_syntax: bool = False,
+                          project: str | None = None, worktree: str | None = None) -> dict:
+        """Edit an existing local project file by replacing exact old_text with new_text (精准修改本机代码/项目文件，优先使用，会弹出本机 Diff 审批); all edits refer to the original. Rejects stale hashes, ambiguous or overlapping matches. Optional start_line disambiguates; dry_run previews the unified diff; check_syntax=true runs an in-memory .py/.json syntax check before writing."""
+        return await asyncio.to_thread(_apply_patch_sync, path, expected_sha256, edits, dry_run, check_syntax, project, worktree)

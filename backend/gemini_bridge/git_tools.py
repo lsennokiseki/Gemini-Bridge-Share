@@ -1,0 +1,325 @@
+import asyncio
+import os
+import subprocess
+from pathlib import Path
+from typing import Annotated, Literal
+
+from mcp.types import ToolAnnotations
+from pydantic import Field
+
+from .code_outline import summarize_diff_symbols
+from .files import build_path_guard
+from .project_registry import require_git
+from .secret_redactor import redact_structure, redact_text, safe_trim_head
+
+
+MAX_GIT_OUTPUT_CHARS = 32000
+
+_READ_SUBCOMMANDS = {
+    "status": ["status"],
+    "log": ["log"],
+    "diff": ["diff"],
+    "show": ["show"],
+    "rev-parse": ["rev-parse"],
+    "ls-files": ["ls-files"],
+    "grep": ["grep"],
+    "blame": ["blame"],
+    "branches": ["branch", "-a", "-vv"],
+    "remotes": ["remote", "-v"],
+    "tags": ["tag", "--list"],
+    "stash_list": ["stash", "list"],
+}
+
+_EXEC_SUBCOMMANDS = {
+    "add",
+    "branch",
+    "checkout",
+    "cherry-pick",
+    "commit",
+    "fetch",
+    "init",
+    "merge",
+    "pull",
+    "push",
+    "rebase",
+    "reset",
+    "restore",
+    "rm",
+    "switch",
+    "tag",
+}
+
+_NON_PATCH_DIFF_FLAGS = frozenset({
+    "--stat",
+    "--numstat",
+    "--shortstat",
+    "--name-only",
+    "--name-status",
+    "--summary",
+    "--no-patch",
+    "-s",
+    "--raw",
+    "--dirstat",
+    "--check",
+})
+
+_BLOCKED_FLAG_PREFIXES = (
+    "-c",
+    "--config",
+    "--config-env",
+    "--exec-path",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--super-prefix",
+    "--template",
+    "--upload-pack",
+    "--receive-pack",
+    "--exec",
+    "--ext-diff",
+    "--textconv",
+    "--gui",
+    "-C",
+)
+
+
+_GIT_ENV_ALLOWLIST = (
+    "HOME",
+    "PATH",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "GPG_TTY",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+)
+
+
+def _has_non_patch_diff_flag(args: list[str]) -> bool:
+    for arg in args:
+        if arg == "--":
+            break
+        if arg in _NON_PATCH_DIFF_FLAGS or arg.startswith(("--stat=", "--dirstat=", "--shortstat=", "--raw=")):
+            return True
+    return False
+
+
+def _build_git_env() -> dict[str, str]:
+    if os.name == "nt":
+        from .windows_jobs import environment
+        env = environment()
+        for key in _GIT_ENV_ALLOWLIST:
+            if key in os.environ and key not in env:
+                env[key] = os.environ[key]
+    else:
+        env = {key: os.environ[key] for key in _GIT_ENV_ALLOWLIST if key in os.environ}
+    extra_bins = [str(Path.home() / "bin"), str(Path.home() / ".local/bin")]
+    path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    for b in reversed(extra_bins):
+        if b not in path_parts:
+            path_parts.insert(0, b)
+    env["PATH"] = os.pathsep.join(path_parts)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env.setdefault("LC_ALL", "C.UTF-8")
+    return env
+
+
+def _validate_args(args: list[str], blocked: tuple[Path, ...], *, subcommand: str | None = None) -> None:
+    after_double_dash = False
+    skip_flag_check = False
+    for arg in args:
+        is_message_value = False
+        if skip_flag_check:
+            skip_flag_check = False
+            is_message_value = True
+        elif after_double_dash:
+            pass
+        elif arg == "--":
+            after_double_dash = True
+        else:
+            if any(
+                arg == p or arg.startswith(p + "=") or (len(p) == 2 and arg.startswith(p))
+                for p in _BLOCKED_FLAG_PREFIXES
+            ):
+                raise ValueError(f"Disallowed git flag for security reasons: {arg}")
+            if subcommand in (None, "commit", "tag", "merge") and arg in ("-m", "--message"):
+                skip_flag_check = True
+        low = arg.lower()
+        if not after_double_dash and not is_message_value and "file://" in low:
+            raise ValueError("file:// remotes are not allowed.")
+        for b in blocked:
+            if str(b) in arg:
+                raise PermissionError(f"Argument references a protected path: {arg}")
+
+
+def _truncate(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    trimmed = safe_trim_head(text, limit)
+    return trimmed + f"\n...(truncated {len(text) - len(trimmed)} chars)..."
+
+
+def _run_git_sync(
+    git_bin: str,
+    repo_dir: Path,
+    cmd_args: list[str],
+    timeout_seconds: float,
+    output_limit: int,
+    *,
+    state_dir: Path | str | None = None,
+    include_symbol_summary: bool = False,
+) -> dict:
+    command = [git_bin, "-C", str(repo_dir), *cmd_args]
+    try:
+        extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+        proc = subprocess.run(
+            command,
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_seconds,
+            env=_build_git_env(),
+            **extra,
+        )
+        symbol_summary: list[str] = []
+        if include_symbol_summary and proc.returncode == 0 and proc.stdout:
+            symbol_summary = summarize_diff_symbols(repo_dir, proc.stdout)
+            if symbol_summary:
+                symbol_summary = redact_structure(symbol_summary, state_dir=state_dir, mode="runtime")
+        red_out = redact_text(proc.stdout, state_dir=state_dir, mode="runtime")
+        red_err = redact_text(proc.stderr, state_dir=state_dir, mode="runtime")
+        result = {
+            "repo_path": str(repo_dir),
+            "command": ["git", *cmd_args],
+            "exit_code": proc.returncode,
+            "timed_out": False,
+            "stdout": _truncate(red_out, output_limit),
+            "stderr": _truncate(red_err, output_limit),
+        }
+        if symbol_summary:
+            result["symbol_summary"] = symbol_summary
+        return result
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        red_out = redact_text(out, state_dir=state_dir, mode="runtime")
+        red_err = redact_text(err, state_dir=state_dir, mode="runtime")
+        return {
+            "repo_path": str(repo_dir),
+            "command": ["git", *cmd_args],
+            "exit_code": None,
+            "timed_out": True,
+            "stdout": _truncate(red_out, output_limit),
+            "stderr": _truncate(red_err, output_limit),
+        }
+
+
+def add_git_tools(mcp, root: Path, bridge_dir: Path, projects) -> None:
+    """Register safe read-only and user-approved mutating Git tools."""
+    _, blocked = build_path_guard(root, bridge_dir)
+    read_only = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
+    mutating = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+
+    @mcp.tool(annotations=read_only)
+    async def git_read(
+        repo_path: str,
+        action: Literal[
+            "status",
+            "log",
+            "diff",
+            "show",
+            "rev-parse",
+            "ls-files",
+            "grep",
+            "blame",
+            "branches",
+            "remotes",
+            "tags",
+            "stash_list",
+        ] = "status",
+        args: list[str] = [],
+        timeout_seconds: Annotated[float, Field(ge=1.0, le=60.0)] = 15.0,
+        max_output_chars: Annotated[int, Field(ge=500, le=MAX_GIT_OUTPUT_CHARS)] = 16000,
+    ) -> dict:
+        """Run read-only Git inspection commands on a local repository (查看本机 Git 仓库状态、提交日志、diff、分支、blame 等: status, log, diff, show, branches, remotes, etc.). Relative repo_path starts in the default project checkout."""
+        repo_dir = projects.file_path(repo_path)
+        if not repo_dir.is_dir():
+            raise FileNotFoundError(f"Repository directory does not exist: {repo_dir}")
+        _validate_args(args, blocked, subcommand=action)
+        base_args = list(_READ_SUBCOMMANDS[action])
+        # Keep branches/remotes/tags/stash_list strictly read-only by ignoring extra mutating flags unless simple refs/format
+        if action in ("branches", "remotes", "tags", "stash_list") and args:
+            raise ValueError(f"Action {action!r} does not accept extra args.")
+        git_bin = require_git()
+        want_symbol_summary = action == "diff" and not _has_non_patch_diff_flag(args)
+        return await asyncio.to_thread(
+            _run_git_sync,
+            git_bin,
+            repo_dir,
+            [*base_args, *args],
+            timeout_seconds,
+            max_output_chars,
+            state_dir=bridge_dir,
+            include_symbol_summary=want_symbol_summary,
+        )
+
+    @mcp.tool(annotations=mutating)
+    async def git_exec(
+        repo_path: str,
+        subcommand: Literal[
+            "add",
+            "branch",
+            "checkout",
+            "cherry-pick",
+            "commit",
+            "fetch",
+            "init",
+            "merge",
+            "pull",
+            "push",
+            "rebase",
+            "reset",
+            "restore",
+            "rm",
+            "switch",
+            "tag",
+        ],
+        args: list[str] = [],
+        timeout_seconds: Annotated[float, Field(ge=1.0, le=180.0)] = 60.0,
+        max_output_chars: Annotated[int, Field(ge=500, le=MAX_GIT_OUTPUT_CHARS)] = 16000,
+    ) -> dict:
+        """Run a state-changing or network Git command on a local repository (对本机 Git 仓库执行提交、切换分支、拉取、推送等操作: fetch, pull, push, switch, checkout, commit, merge, etc.). Relative repo_path starts in the default project checkout. Never passes through a shell."""
+        if subcommand not in _EXEC_SUBCOMMANDS:
+            raise ValueError(f"Unsupported git subcommand: {subcommand}")
+        repo_dir = projects.file_path(repo_path)
+        if not repo_dir.is_dir():
+            raise FileNotFoundError(f"Repository directory does not exist: {repo_dir}")
+        _validate_args(args, blocked, subcommand=subcommand)
+        git_bin = require_git()
+        return await asyncio.to_thread(
+            _run_git_sync,
+            git_bin,
+            repo_dir,
+            [subcommand, *args],
+            timeout_seconds,
+            max_output_chars,
+            state_dir=bridge_dir,
+        )

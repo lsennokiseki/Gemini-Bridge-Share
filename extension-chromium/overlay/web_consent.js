@@ -104,6 +104,7 @@ export function createWebConsentController(ctx) {
           state.handledCardEls.add(card.cardEl);
           if (hostEl) state.handledCardEls.add(hostEl);
           state.handledFingerprints.set(card.fingerprint, now);
+          const preserveFocus = Boolean(ctx.isUserTypingInComposer?.(900));
           ctx.appendWebTrace?.("web_consent_action", {
             action: "auto_click",
             fp: fpShort,
@@ -111,8 +112,9 @@ export function createWebConsentController(ctx) {
             paused: Boolean(state.dashboard?.paused),
             hasTurn,
             inWin,
+            preserveFocus,
           });
-          ctx.ui.safeClickHiddenCardButton(card, targetBtn);
+          ctx.ui.safeClickHiddenCardButton(card, targetBtn, { preserveFocus });
           const verifyTimer = setTimeout(() => {
             autoConsentVerifyTimers.delete(verifyTimer);
             if (ctx.isDestroyed?.()) return;

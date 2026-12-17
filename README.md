@@ -1,4 +1,4 @@
-# Gemini Bridge 定制分享包 (`v0.1.2-mod70`)
+# Gemini Bridge 定制分享包 (`v0.1.2-mod89`)
 
 基于开源项目 [`Sword-New-New/Gemini-Bridge`](https://github.com/Sword-New-New/Gemini-Bridge)（`v0.1.2`，MIT）深度定制的本地 MCP 桥接增强版，让 **Gemini 网页端** 在逐次审批的安全边界内直接读写本机项目文件、检索代码、运行终端命令并管理多项目会话。
 
@@ -58,7 +58,7 @@
      ```
      *(如果你用的是免费临时隧道，重连后 `/mcp` 地址会变化，按终端/剪贴板提示到 `gemini.google.com/apps` 更新并 `approve` 新配对码即可；若使用固定域名且只想不断连重启后端，可改用 `-Action RestartMcp`。)*
    - **平时手动开窗口跑 `gemini-bridge tunnel`**：按 `Ctrl+C` 关掉旧窗口再重新运行一次即可。
-3. **刷新浏览器扩展和网页**：打开 `chrome://extensions`（Edge 为 `edge://extensions`），点 **Gemini Bridge** 卡片上的**刷新**图标（确认版本号变为 `0.1.2-mod70`），再切回 `gemini.google.com` 按 **`F5`**。
+3. **刷新浏览器扩展和网页**：打开 `chrome://extensions`（Edge 为 `edge://extensions`），点 **Gemini Bridge** 卡片上的**刷新**图标（确认版本号变为 `0.1.2-mod89`），再切回 `gemini.google.com` 按 **`F5`**。
 4. **验证正常**：运行 `powershell -ExecutionPolicy Bypass -File ".\scripts\diagnose.ps1"` 确认进程、端口和连接正常。
 
 ---
@@ -71,7 +71,8 @@
 - **默认模型、思考等级与对话/任务模式固定 + 用量显示**：支持新会话自动切换指定模型、思考深度与「对话 / 任务」模式，并在控制栏展示当前账号用量。
 - **网页确认卡稳健放行 + 原生选目录与改版快照**：支持自动跳过网页端确认卡（含未消费自动展开原卡兜底）；侧栏与页内面板可直接调起 Windows 原生文件夹选择框，遇到 Gemini 网页改版可一键采集脱敏 DOM 快照辅助适配。
 - **高并发与长连接性能优化（`mod70`）**：Native Messaging 改用持久长连接复用并增加后台请求去重与短缓存；前端消除流式重排与后台会话重绘风暴；后端文件工具与控制面全链路 `asyncio.to_thread` 异步化，多标签高频并发下稳定流畅。
-- **高并发命令执行、写前撤回保护与唤醒自愈**：支持 PowerShell 7 实机定位与 48 路高并发、SQLite WAL 加固、`run_command` 反引号预检、写/改文件前自动保存 Undo 撤回快照（`undo_restore.ps1`）、`project_handoff` 跨对话交接单，以及睡眠唤醒后秒级自动救活隧道。
+- **单会话收紧、中途插话与上下文/文件卡片增强（`mod76`–`mod89`）**：支持单会话权限收紧、任务执行中途 `note`/`steer` 插话、会话上下文 Token 估算与分模型轮次用量统计、`GB_FILES_V1` 交互式文件卡片、`read_file` 多字节 UTF-8 边界自动对齐、底栏执行态自适应瘦身，以及全面适配新版 Gemini React/Base-UI/Lexical 界面与一体化排障现场包。
+- **代码智能、三档防泄密脱敏与唤醒自愈**：支持 `code_outline` 按符号读取与 `apply_patch` 静态语法校验、三档纯标准库防泄密脱敏与诊断打包、PowerShell 7 实机定位与 48 路高并发、SQLite WAL 加固、`run_command` 反引号预检、写/改前自动保存 Undo 撤回快照（`undo_restore.ps1`）、`project_handoff` 跨对话交接单，以及睡眠唤醒后秒级自动救活隧道。
 
 完整增强清单见 [`docs/CUSTOM_FEATURES.md`](./docs/CUSTOM_FEATURES.md)。
 
@@ -100,8 +101,8 @@
 | --- | --- |
 | `AI_INSTALL_GUIDE.md` | 面向 AI 与进阶用户的确定性分步安装、绑定与排障 SOP |
 | `sync_to_appdata.ps1` | 前端/后端语法校验 + 上游 `0.1.2` 强版本门禁 + 同步脚本 |
-| `backend/gemini_bridge/` | 16 个后端定制补丁模块（覆盖安装到上游 `v0.1.2` venv 中） |
-| `extension-chromium/` | 完整定制版 Chromium 扩展（`0.1.2-mod70`） |
+| `backend/gemini_bridge/` | 35 个后端定制补丁模块（覆盖安装到上游 `v0.1.2` venv 中） |
+| `extension-chromium/` | 完整定制版 Chromium 扩展（`0.1.2-mod89`） |
 | `scripts/` | 一键只读自检（`diagnose.ps1`）、开机与唤醒自愈（`manage_autostart.ps1` / `run_tunnel_hidden.ps1`）、Undo 撤回（`undo_restore.ps1`）与可选固定域名配置示例 |
 | `docs/` | 定制功能清单、多账号接入、故障速查与网页改版适配 SOP |
 | `templates/` | 可直接复制到 Gemini 的助手技能模板与 `AGENTS.md` 示例 |

@@ -18,8 +18,15 @@ from pydantic import BaseModel, Field
 
 from .command_cancellation import CommandCancellation
 from .command_policy import command_prefix
+from .output_compact import (
+    MAX_COMPACT_OUTPUT_CHARS,
+    clean_terminal_output,
+    compact_command_output,
+    infer_exec_failure_hint,
+)
 from .permission_scope import Scope
 from .powershell_guard import detect_powershell_backtick_risk
+from .secret_redactor import redact_text, safe_trim_tail
 
 ACTIONS = {"run_command", "command_status", "stop_command"}
 MAX_ACTIVE = 48
@@ -50,6 +57,8 @@ class CommandResult(BaseModel):
     stdout_tail: str
     stderr_tail: str
     elapsed_seconds: float
+    compacted: bool = False
+    hint: str | None = None
 
 
 @dataclass
@@ -67,6 +76,7 @@ class Job:
     stop_reason: str | None = None
     windows_job: object | None = None
     command_preview: str = ""
+    state_dir: Path | None = None
 
     def status_fields(self):
         state = "running"
@@ -76,22 +86,51 @@ class Job:
         elapsed = round((self.finished or time.monotonic()) - self.started, 3)
         return state, exit_code, elapsed
 
-    def result(self, tail_bytes=8000):
+    def result(self, tail_bytes: int = 8000, *, compact: bool = False) -> CommandResult:
         state, exit_code, elapsed = self.status_fields()
-        out = self.stdout[-tail_bytes:].decode("utf-8", "replace")
-        err = self.stderr[-tail_bytes:].decode("utf-8", "replace")
+        if compact:
+            raw_out = self.stdout.decode("utf-8", "replace")
+            raw_err = self.stderr.decode("utf-8", "replace")
+            hint = (infer_exec_failure_hint(exit_code, raw_out, raw_err) or None) if exit_code not in (None, 0) else None
+            red_out = redact_text(raw_out, state_dir=self.state_dir, mode="runtime")
+            red_err = redact_text(raw_err, state_dir=self.state_dir, mode="runtime")
+            eff_code = exit_code if exit_code is not None else 0
+            comp = compact_command_output(
+                red_out, red_err, exit_code=eff_code, max_chars=MAX_COMPACT_OUTPUT_CHARS
+            )
+            if comp["compacted"]:
+                return CommandResult(
+                    job_id=self.id, project=self.project, cwd=str(self.cwd), state=state,
+                    exit_code=exit_code,
+                    stdout_tail=str(comp["summary"]), stderr_tail="",
+                    elapsed_seconds=elapsed, compacted=True, hint=hint,
+                )
+            out = safe_trim_tail(clean_terminal_output(red_out), tail_bytes)
+            err = safe_trim_tail(clean_terminal_output(red_err), tail_bytes)
+            return CommandResult(
+                job_id=self.id, project=self.project, cwd=str(self.cwd), state=state,
+                exit_code=exit_code,
+                stdout_tail=out, stderr_tail=err,
+                elapsed_seconds=elapsed, compacted=False, hint=hint,
+            )
+        raw_out = self.stdout[-tail_bytes:].decode("utf-8", "replace")
+        raw_err = self.stderr[-tail_bytes:].decode("utf-8", "replace")
+        hint = (infer_exec_failure_hint(exit_code, raw_out, raw_err) or None) if exit_code not in (None, 0) else None
+        out = clean_terminal_output(redact_text(raw_out, state_dir=self.state_dir, mode="runtime"))
+        err = clean_terminal_output(redact_text(raw_err, state_dir=self.state_dir, mode="runtime"))
         return CommandResult(
             job_id=self.id, project=self.project, cwd=str(self.cwd), state=state,
             exit_code=exit_code,
             stdout_tail=out, stderr_tail=err,
-            elapsed_seconds=elapsed,
+            elapsed_seconds=elapsed, compacted=False, hint=hint,
         )
 
 
 class CommandJobs:
-    def __init__(self):
+    def __init__(self, state_dir: Path | None = None):
         self.jobs = OrderedDict()
         self.starting = 0
+        self.state_dir = state_dir
 
     def lookup(self, job_id, cid):
         job = self.jobs.get(job_id)
@@ -99,7 +138,7 @@ class CommandJobs:
             raise PermissionError("Unknown command job for this connection.")
         return job
 
-    async def run(self, command, cwd, cid, project, timeout, background, bind_job=None):
+    async def run(self, command, cwd, cid, project, timeout, background, bind_job=None, *, compact: bool = False):
         active = self.starting + sum(not job.done.is_set() for job in self.jobs.values())
         if active >= MAX_ACTIVE:
             raise ValueError("Too many commands are running. Stop a job and retry.")
@@ -135,6 +174,7 @@ class CommandJobs:
                     job = Job(
                         uuid.uuid4().hex, cid, project, cwd, proc,
                         windows_job=handle, command_preview=preview_text,
+                        state_dir=self.state_dir,
                     )
                     self.jobs[job.id] = job
                     asyncio.create_task(self.watch(job))
@@ -150,7 +190,7 @@ class CommandJobs:
                 with anyio.move_on_after(timeout):
                     await job.done.wait()
             await anyio.lowlevel.checkpoint_if_cancelled()
-            return job.result()
+            return job.result(compact=compact)
         except asyncio.CancelledError:
             if job is not None:
                 with anyio.CancelScope(shield=True):
@@ -271,7 +311,7 @@ class CommandJobs:
 
 
 def register_commands(ctx):
-    jobs = CommandJobs()
+    jobs = CommandJobs(state_dir=getattr(ctx, "state", None))
     mcp = ctx.mcp
     mcp.command_cancellation = CommandCancellation()
     mcp.command_jobs = jobs
@@ -298,17 +338,18 @@ def register_commands(ctx):
     async def run_command(command: Annotated[str, Field(min_length=1, max_length=12000)],
                           cwd: str = ".", timeout_seconds: Annotated[float, Field(gt=0, le=300)] = 60,
                           background: bool = False, project: str | None = None,
-                          worktree: str | None = None) -> CommandResult:
-        """Run an owner-approved local shell command in a local project directory (在本机项目目录运行终端命令、测试或构建脚本，需本机确认). The working directory is project-scoped; commands use the local OS account. On Windows, commands run in PowerShell (`pwsh` 7 when available, else Windows PowerShell 5.1)—avoid bash-only flags/heredocs (`head -n`, `rm -rf`, `grep`, `<<'EOF'`), and prefer `;` over `&&`/`||` unless sure PowerShell 7 is active. Keep `command` concise (hard limit 12,000 chars); for long or multi-line scripts, write a `.py`/`.ps1` file with `write_file` first and execute it instead of embedding large code inline. Use regular file and Git tools for those operations. For commands likely to run longer than ~20-30s (or dev servers), prefer background=true and wait in slices via command_status(job_id, wait_seconds=20). If a foreground call outlives the wait, use command_status or stop_command with job_id."""
+                          worktree: str | None = None, compact: bool = False) -> CommandResult:
+        """Run an owner-approved local shell command in a local project directory (在本机项目目录运行终端命令、测试或构建脚本，需本机确认). The working directory is project-scoped; commands use the local OS account. On Windows, commands run in PowerShell (`pwsh` 7 when available, else Windows PowerShell 5.1)—avoid bash-only flags/heredocs (`head -n`, `rm -rf`, `grep`, `<<'EOF'`), and prefer `;` over `&&`/`||` unless sure PowerShell 7 is active. Keep `command` concise (hard limit 12,000 chars); for long or multi-line scripts, write a `.py`/`.ps1` file with `write_file` first and execute it instead of embedding large code inline. Use regular file and Git tools for those operations. For commands likely to run longer than ~20-30s (or dev servers), prefer background=true and wait in slices via command_status(job_id, wait_seconds=20). If a foreground call outlives the wait, use command_status or stop_command with job_id. Set compact=true for noisy test/build runs to return framework-aware high-signal output."""
         cid, scope, _ = ctx.current_call()
         return await jobs.run(command, Path(scope.targets[0]), cid, scope.project, timeout_seconds, background,
-                              bind_job=getattr(ctx.mcp.permissions, "bind_job", None))
+                              bind_job=getattr(ctx.mcp.permissions, "bind_job", None), compact=compact)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     async def command_status(
         job_id: str,
         tail_bytes: Annotated[int, Field(ge=1, le=LOG_LIMIT)] = 8000,
         wait_seconds: Annotated[float, Field(ge=0, le=20)] = 0,
+        compact: bool = False,
     ) -> CommandResult:
         """Read the last stdout and stderr, status and exit code of your command. Pass wait_seconds (0..20) to wait up to that long for a running job to finish, returning immediately once it exits."""
         cid, _, _ = ctx.current_call()
@@ -316,7 +357,7 @@ def register_commands(ctx):
         if wait_seconds > 0 and not job.done.is_set():
             with anyio.move_on_after(wait_seconds):
                 await job.done.wait()
-        return job.result(tail_bytes)
+        return job.result(tail_bytes, compact=compact)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     async def stop_command(job_id: str) -> CommandResult:

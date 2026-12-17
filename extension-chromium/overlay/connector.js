@@ -37,6 +37,8 @@ export const BUILTIN_GEMINI_APPS = new Set([
   "utilities",
   "openstax",
   "github",
+  "google 商家资料",
+  "google business profile",
 ]);
 
 export function normalizeConnectorName(value) {
@@ -65,6 +67,16 @@ export function isSkillFooterText(text) {
     /^manage\s*(skills?|gems?)/.test(s) ||
     /^explore\s*(skills?|gems?)/.test(s)
   );
+}
+
+export function isSkillHeaderText(text) {
+  const s = String(text ?? "").trim().toLowerCase();
+  return /^(?:skills?|gems?|技能|我的\s*skills?|我的技能)$/.test(s);
+}
+
+export function isAppHeaderText(text) {
+  const s = String(text ?? "").trim().toLowerCase();
+  return /^(?:关联应用|已关联的应用|应用|connected\s*apps?|apps?|extensions?)$/.test(s);
 }
 
 export function isAppFooterText(text) {
@@ -196,8 +208,56 @@ export function extractConnectorMenuCandidates(doc, { allowDocFallback = true } 
   }
   const parsed = rawNodes.map(parseMentionMenuItem).filter(Boolean);
   if (parsed.length === 0) {
-    return { all: [], apps: [], customApps: [], skills: [], hasFooterAnchor: false };
+    return { all: [], apps: [], customApps: [], skills: [], hasFooterAnchor: false, hasSectionHeader: false };
   }
+
+  // 识别新版 Gemini @ 菜单顶部分组标题（如 "skill" / "关联应用"）
+  const headerNodes = [];
+  const menuContainer =
+    rawNodes[0]?.closest?.('.cdk-overlay-pane, [role="menu"], [role="listbox"], mat-action-list') || overlayRoot;
+  if (menuContainer && typeof menuContainer.querySelectorAll === "function") {
+    for (const candidate of menuContainer.querySelectorAll("*")) {
+      if (!candidate || !candidate.isConnected) continue;
+      if (candidate.closest?.('[data-gemini-bridge-host], [role="menuitem"], [role="option"]')) continue;
+      if (candidate.querySelector?.('[role="menuitem"], [role="option"]')) continue;
+      if (!isElementVisibleForMention(candidate)) continue;
+      const txt = String(candidate.innerText ?? candidate.textContent ?? "").replace(/\s+/g, " ").trim();
+      if (!txt || txt.length > 32) continue;
+      if (isSkillHeaderText(txt)) headerNodes.push({ el: candidate, section: "skill" });
+      else if (isAppHeaderText(txt)) headerNodes.push({ el: candidate, section: "app" });
+    }
+  }
+
+  const resolveHeaderSection = (itemEl) => {
+    if (!itemEl) return "";
+    const groupEl = itemEl.closest?.('[role="group"]');
+    if (groupEl) {
+      const groupLabel = (groupEl.getAttribute?.("aria-label") || "").trim();
+      if (isSkillHeaderText(groupLabel)) return "skill";
+      if (isAppHeaderText(groupLabel)) return "app";
+    }
+    if (headerNodes.length > 0 && typeof itemEl.compareDocumentPosition === "function") {
+      let matchedSection = "";
+      for (const h of headerNodes) {
+        if ((h.el.compareDocumentPosition(itemEl) & 4) !== 0) {
+          matchedSection = h.section;
+        }
+      }
+      if (matchedSection) return matchedSection;
+    }
+    const parent = itemEl.parentElement;
+    if (parent && Array.isArray(parent.children)) {
+      let matchedSection = "";
+      for (const ch of parent.children) {
+        if (ch === itemEl) break;
+        const txt = String(ch.innerText ?? ch.textContent ?? "").replace(/\s+/g, " ").trim();
+        if (isSkillHeaderText(txt)) matchedSection = "skill";
+        else if (isAppHeaderText(txt)) matchedSection = "app";
+      }
+      if (matchedSection) return matchedSection;
+    }
+    return "";
+  };
 
   // 根据 Gemini 官方 @ 菜单锚点（查看所有 skill / 查看所有关联应用）切分区段
   const skillFooterIdx = parsed.findIndex((p) => p.isSkillFooter);
@@ -205,6 +265,7 @@ export function extractConnectorMenuCandidates(doc, { allowDocFallback = true } 
   const hasFooterAnchor = skillFooterIdx >= 0 || appFooterIdx >= 0;
 
   const items = [];
+  let hasSectionHeader = false;
   for (let i = 0; i < parsed.length; i++) {
     const p = parsed[i];
     if (p.isFooterNav) continue;
@@ -213,6 +274,12 @@ export function extractConnectorMenuCandidates(doc, { allowDocFallback = true } 
       section = "skill";
     } else if (appFooterIdx >= 0 && i > appFooterIdx) {
       section = "other";
+    } else {
+      const hdrSec = resolveHeaderSection(p.el);
+      if (hdrSec) {
+        section = hdrSec;
+        hasSectionHeader = true;
+      }
     }
     items.push({ ...p, section });
   }
@@ -220,7 +287,7 @@ export function extractConnectorMenuCandidates(doc, { allowDocFallback = true } 
   const apps = items.filter((it) => it.section === "app");
   const skills = items.filter((it) => it.section === "skill");
   const customApps = apps.filter((it) => !BUILTIN_GEMINI_APPS.has(it.name.toLowerCase()));
-  return { all: items, apps, customApps, skills, hasFooterAnchor };
+  return { all: items, apps, customApps, skills, hasFooterAnchor, hasSectionHeader };
 }
 
 function isGenuineMentionMenu(menu, wantedLower = "") {
@@ -234,7 +301,7 @@ function isGenuineMentionMenu(menu, wantedLower = "") {
   ) {
     return true;
   }
-  if (menu.hasFooterAnchor) return true;
+  if (menu.hasFooterAnchor || menu.hasSectionHeader) return true;
   if (menu.skills.length > 0) return true;
   if (menu.apps.some((it) => BUILTIN_GEMINI_APPS.has(it.name.toLowerCase()))) return true;
   return false;
@@ -265,6 +332,16 @@ export function findComposerEditor(doc, pillEl = null) {
   return null;
 }
 
+const MENTION_CHIP_SELECTOR =
+  '[data-at-mention-chip], [data-mention-tool-name], [contenteditable="false"], [class*="mention"], [class*="chip"], [data-mention], [data-extension-name]';
+
+const isPlainLexicalTextSpan = (node) =>
+  node?.tagName?.toLowerCase() === "span" &&
+  node.getAttribute?.("data-lexical-text") === "true" &&
+  !node.hasAttribute?.("data-at-mention-chip") &&
+  !node.hasAttribute?.("data-mention-tool-name") &&
+  node.getAttribute?.("contenteditable") !== "false";
+
 export function hasConnectorMentionInEditor(editor, name) {
   const norm = normalizeConnectorName(name).toLowerCase();
   if (!editor || !norm) return false;
@@ -277,12 +354,13 @@ export function hasConnectorMentionInEditor(editor, name) {
   if (lower.includes(`\ufeff${norm}\ufeff`)) return true;
   const escaped = norm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   if (new RegExp(`\\ufeff${escaped}[^\\ufeff]*\\ufeff`, "i").test(raw)) return true;
-  const chipNodes = editor.querySelectorAll?.(
-    '[contenteditable="false"], [class*="mention"], [class*="chip"], [data-mention], [data-extension-name]'
-  );
+  const chipNodes = editor.querySelectorAll?.(MENTION_CHIP_SELECTOR);
   if (chipNodes) {
     for (const chip of chipNodes) {
-      const chipText = normalizeConnectorName(chip.textContent || chip.getAttribute?.("data-extension-name") || "").toLowerCase();
+      if (chip.getAttribute?.("data-at-mention-chip") === "false") continue;
+      const chipText = normalizeConnectorName(
+        chip.textContent || chip.getAttribute?.("data-extension-name") || ""
+      ).toLowerCase();
       if (chipText === norm || chipText.startsWith(norm)) return true;
     }
   }
@@ -612,28 +690,121 @@ async function insertAtTriggerAtStart(editor, doc) {
   return {
     method,
     insertedText: needsTrailSpace ? "@ " : "@",
+    queryPrefix: "@",
+    trailingSpace: needsTrailSpace ? " " : "",
     position: "start",
     prependedBlock,
   };
+}
+
+function buildConnectorFilterChunks(wanted) {
+  const norm = normalizeConnectorName(wanted);
+  if (!norm) return [];
+  const parts = norm.split(/\s+/).filter(Boolean);
+  if (parts.length > 1 && parts[0].length >= 2) {
+    return [parts[0], " " + parts.slice(1).join(" ")];
+  }
+  return [norm];
+}
+
+function insertQueryChunkAfterAt(editor, doc, chunk, prevQueryPrefix = "@") {
+  if (!editor || !chunk) return "none";
+  const prefixLen = stripZeroWidth(prevQueryPrefix).length;
+  if (editor.tagName === "TEXTAREA" || editor.tagName === "INPUT") {
+    const cur = String(editor.value ?? "");
+    const idx = cur.startsWith(prevQueryPrefix) ? prevQueryPrefix.length : cur.startsWith("@") ? 1 : 0;
+    editor.value = cur.slice(0, idx) + chunk + cur.slice(idx);
+    const nextPos = idx + chunk.length;
+    editor.setSelectionRange?.(nextPos, nextPos);
+    const inp = makeInputEvent("input", "insertText", chunk);
+    if (inp) editor.dispatchEvent(inp);
+    return "textarea";
+  }
+
+  if (doc.activeElement !== editor) editor.focus?.();
+  const targetBlock = findFirstEditableBlock(editor) || editor;
+  setRangeAtBlockOffset(targetBlock, prefixLen, doc, true);
+
+  const before = getEditorPlainText(editor);
+  let method = "none";
+  if (typeof doc.execCommand === "function") {
+    try {
+      if (doc.execCommand("insertText", false, chunk)) {
+        method = "execCommand";
+      }
+    } catch {}
+  }
+
+  let current = getEditorPlainText(editor);
+  if (current === before) {
+    const bi = makeInputEvent("beforeinput", "insertText", chunk);
+    if (bi) editor.dispatchEvent(bi);
+    current = getEditorPlainText(editor);
+    if (current !== before) method = "beforeinput";
+  }
+
+  if (current === before) {
+    const firstText = findFirstTextNode(targetBlock);
+    if (firstText) {
+      const val = String(firstText.nodeValue ?? "");
+      let cut = 0;
+      let visible = 0;
+      while (cut < val.length && visible < prefixLen) {
+        if (!/[\u200b-\u200d\ufeff]/.test(val[cut])) visible += 1;
+        cut += 1;
+      }
+      firstText.nodeValue = val.slice(0, cut) + chunk + val.slice(cut);
+    } else {
+      const node = doc.createTextNode(chunk);
+      if (targetBlock.firstChild) targetBlock.insertBefore(node, targetBlock.firstChild);
+      else targetBlock.append(node);
+    }
+    const inp = makeInputEvent("input", "insertText", chunk);
+    if (inp) editor.dispatchEvent(inp);
+    method = "dom";
+  }
+
+  setRangeAtBlockOffset(targetBlock, prefixLen + chunk.length, doc, true);
+  return method;
+}
+
+function findMatchedConnectorItem(menu, wantedLower) {
+  if (!menu || !wantedLower) return null;
+  const safeApps = (menu.apps || []).filter((it) => !it.isFooterNav);
+  const safeAll = (menu.all || []).filter((it) => !it.isFooterNav && it.section !== "skill");
+  const customApps = (menu.customApps || []).filter((it) => !it.isFooterNav);
+  return (
+    safeApps.find((it) => it.name.toLowerCase() === wantedLower) ||
+    safeAll.find((it) => it.name.toLowerCase() === wantedLower) ||
+    safeApps.find((it) => it.name.toLowerCase().startsWith(wantedLower)) ||
+    safeAll.find((it) => it.name.toLowerCase().startsWith(wantedLower)) ||
+    customApps.find((it) => it.name.toLowerCase().includes(wantedLower)) ||
+    null
+  );
 }
 
 function revertAtTrigger(editor, doc, inserted = "@") {
   if (!editor) return;
   const info =
     typeof inserted === "string"
-      ? { insertedText: inserted, position: "end", prependedBlock: null }
+      ? { insertedText: inserted, queryPrefix: inserted, position: "end", prependedBlock: null }
       : {
           insertedText: inserted?.insertedText || "@",
+          queryPrefix: inserted?.queryPrefix || inserted?.insertedText || "@",
           position: inserted?.position || "end",
           prependedBlock: inserted?.prependedBlock || null,
         };
   const suffix = info.insertedText || "@";
+  const queryPrefix = info.queryPrefix || "@";
 
   if (editor.tagName === "TEXTAREA" || editor.tagName === "INPUT") {
     const cur = String(editor.value ?? "");
     if (info.position === "start") {
       if (cur.startsWith(suffix)) {
         editor.value = cur.slice(suffix.length);
+        editor.dispatchEvent(new Event("input", { bubbles: true }));
+      } else if (cur.startsWith(queryPrefix)) {
+        editor.value = cur.slice(queryPrefix.length);
         editor.dispatchEvent(new Event("input", { bubbles: true }));
       } else if (cur.startsWith("@")) {
         editor.value = cur.slice(1);
@@ -651,10 +822,16 @@ function revertAtTrigger(editor, doc, inserted = "@") {
     return;
   }
 
-  if (info.position === "start") {
+    if (info.position === "start") {
     const firstBlock = findFirstEditableBlock(editor) || editor;
     const blockClean = stripZeroWidth(firstBlock.textContent || "");
-    const removeLen = blockClean.startsWith(suffix) ? suffix.length : blockClean.startsWith("@") ? 1 : 0;
+    const removeLen = blockClean.startsWith(suffix)
+      ? suffix.length
+      : blockClean.startsWith(queryPrefix)
+        ? queryPrefix.length
+        : blockClean.startsWith("@")
+          ? 1
+          : 0;
     if (removeLen > 0) {
       let removedByExec = false;
       const sel = globalThis.getSelection?.() || doc.defaultView?.getSelection?.();
@@ -697,6 +874,28 @@ function revertAtTrigger(editor, doc, inserted = "@") {
         dropFromNode(firstBlock);
         const inp = makeInputEvent("input", "deleteContentBackward", null);
         if (inp) editor.dispatchEvent(inp);
+      }
+      // 若整个编辑器仅含我们刚插入的 @ 触发词却仍残留（慢加载下 Quill 未同步删掉内部状态），用 selectAll+delete 彻底清空
+      const remAfter = stripZeroWidth(getEditorPlainText(editor)).trim();
+      if (
+        remAfter &&
+        (remAfter === suffix.trim() || remAfter === queryPrefix.trim() || /^@+$/.test(remAfter))
+      ) {
+        if (typeof doc.execCommand === "function") {
+          try {
+            if (doc.activeElement !== editor) editor.focus?.();
+            doc.execCommand("selectAll", false);
+            doc.execCommand("delete", false);
+          } catch {}
+        }
+        const remFinal = stripZeroWidth(getEditorPlainText(editor)).trim();
+        if (remFinal && (remFinal === suffix.trim() || remFinal === queryPrefix.trim() || /^@+$/.test(remFinal))) {
+          for (const ch of [...(firstBlock.childNodes || [])]) {
+            if (ch.nodeType === 3) ch.remove();
+          }
+          const inp = makeInputEvent("input", "deleteContentBackward", null);
+          if (inp) editor.dispatchEvent(inp);
+        }
       }
     }
     if (info.prependedBlock && info.prependedBlock.isConnected) {
@@ -758,28 +957,31 @@ function dispatchSafeClick(elNode) {
 }
 
 function dismissFloatingMenus(doc) {
-  const esc = makeKeyEvent("keydown", "Escape", "Escape", false);
-  if (esc) {
-    const target = doc.activeElement || doc.body;
-    target?.dispatchEvent?.(esc);
+  const target = doc.activeElement || doc.body;
+  for (const type of ["keydown", "keyup"]) {
+    const esc = makeKeyEvent(type, "Escape", "Escape", false);
+    if (esc) {
+      target?.dispatchEvent?.(esc);
+      if (doc && target !== doc) doc.dispatchEvent?.(esc);
+    }
   }
 }
 
 function findMentionChipNode(editor, name) {
   const norm = normalizeConnectorName(name).toLowerCase();
   if (!editor || !norm) return null;
-  const candidates = editor.querySelectorAll?.(
-    '[contenteditable="false"], [data-mention], [data-extension-name], [class*="mention"], [class*="chip"], span'
-  );
-  if (!candidates) return null;
-  let best = null;
+  const explicit = [...(editor.querySelectorAll?.(MENTION_CHIP_SELECTOR) || [])];
+  const fallbackSpans = [...(editor.querySelectorAll?.("span") || [])].filter((n) => !isPlainLexicalTextSpan(n));
+  const candidates = explicit.length > 0 ? [...explicit, ...fallbackSpans] : fallbackSpans;
   for (const node of candidates) {
+    if (node.getAttribute?.("data-at-mention-chip") === "false") continue;
     const tag = node.tagName?.toLowerCase();
     const isNonEditable = node.getAttribute?.("contenteditable") === "false";
     if ((tag === "p" || tag === "div") && !isNonEditable) continue;
-    const text = normalizeConnectorName(node.textContent || node.getAttribute?.("data-extension-name") || "").toLowerCase();
+    const text = normalizeConnectorName(
+      node.textContent || node.getAttribute?.("data-extension-name") || ""
+    ).toLowerCase();
     if (text !== norm && !text.startsWith(norm)) continue;
-    best = node;
     // 向上取完整的 inline blot 包装（如 Quill 外层 span），避免留下空的不可编辑外壳
     let cur = node;
     while (cur.parentElement && cur.parentElement !== editor) {
@@ -792,7 +994,7 @@ function findMentionChipNode(editor, name) {
     }
     return cur;
   }
-  return best;
+  return null;
 }
 
 export function deactivateGeminiConnector({ doc = document, pillEl = null, targetName = "" } = {}) {
@@ -900,14 +1102,22 @@ export async function activateGeminiConnector({
   doc = document,
   pillEl = null,
   targetName = "",
-  timeoutMs = 1500,
+  timeoutMs = 2000,
   pollMs = 16,
   shouldAbortBeforeInsert = null,
   shouldAbort = null,
   abortOnUserInput = false,
 } = {}) {
-  if (shouldAbortBeforeInsert?.() || shouldAbort?.()) {
-    return { status: "aborted" };
+  const checkPreInsertAbort = () => {
+    const preReason = shouldAbortBeforeInsert?.();
+    if (preReason) return typeof preReason === "string" ? preReason : "aborted";
+    const abortReason = shouldAbort?.();
+    if (abortReason) return typeof abortReason === "string" ? abortReason : "aborted";
+    return "";
+  };
+  const preAbortReason = checkPreInsertAbort();
+  if (preAbortReason) {
+    return { status: "aborted", reason: preAbortReason };
   }
   const editor = findComposerEditor(doc, pillEl);
   if (!editor) {
@@ -930,12 +1140,22 @@ export async function activateGeminiConnector({
   if (!looksLikeMentionMenu) {
     menu = { all: [], apps: [], customApps: [], skills: [], hasFooterAnchor: false };
   }
-  let inserted = { method: "reused", insertedText: "", position: "start", prependedBlock: null };
+  let inserted = { method: "reused", insertedText: "", queryPrefix: "@", trailingSpace: "", position: "start", prependedBlock: null };
   const rootEl = doc.documentElement;
   let suppressedOverlay = false;
 
   try {
+    let wasEmptyBeforeAt = false;
+    const isUserInputInterrupt = () => {
+      if (!abortOnUserInput || !wasEmptyBeforeAt) return false;
+      if (hasConnectorMentionInEditor(editor, wanted)) return false;
+      const curNoZw = stripZeroWidth(getEditorPlainText(editor)).trim();
+      const trigNoZw = stripZeroWidth(inserted.insertedText || "@").trim();
+      return curNoZw.length > trigNoZw.length && curNoZw !== trigNoZw;
+    };
+
     if (menu.all.length === 0) {
+      let abortReason = "";
       // 若页面上有残留的无关菜单（如「上传和工具」子菜单），先发 Escape 关闭避免遮挡 @ 列表
       const openMenus = [...doc.querySelectorAll('[role="menu"]')].filter(isElementVisibleForMention);
       if (openMenus.length > 0) {
@@ -943,8 +1163,9 @@ export async function activateGeminiConnector({
         await new Promise((r) => setTimeout(r, 36));
       }
 
-      if (shouldAbortBeforeInsert?.() || shouldAbort?.()) {
-        return { status: "aborted" };
+      abortReason = checkPreInsertAbort();
+      if (abortReason) {
+        return { status: "aborted", reason: abortReason };
       }
 
       // 静默隐身即将弹出的原生 @ 菜单（保持真实几何与可点击性，仅肉眼 opacity:0 零闪烁）
@@ -958,8 +1179,9 @@ export async function activateGeminiConnector({
       editor.focus?.();
       await new Promise((r) => setTimeout(r, 50));
 
-      if (shouldAbortBeforeInsert?.() || shouldAbort?.()) {
-        return { status: "aborted" };
+      abortReason = checkPreInsertAbort();
+      if (abortReason) {
+        return { status: "aborted", reason: abortReason };
       }
 
       // 若输入框草稿里本来就只有孤立残留的 '@'（或 '@@'），先清理干净再重新触发，避免拼成 '@@'
@@ -969,20 +1191,13 @@ export async function activateGeminiConnector({
         await new Promise((r) => setTimeout(r, 25));
       }
 
-      if (shouldAbortBeforeInsert?.() || shouldAbort?.()) {
-        return { status: "aborted" };
+      abortReason = checkPreInsertAbort();
+      if (abortReason) {
+        return { status: "aborted", reason: abortReason };
       }
 
-      const wasEmptyBeforeAt = stripZeroWidth(getEditorPlainText(editor)).trim().length === 0;
+      wasEmptyBeforeAt = stripZeroWidth(getEditorPlainText(editor)).trim().length === 0;
       inserted = await insertAtTriggerAtStart(editor, doc);
-
-      const isUserInputInterrupt = () => {
-        if (!abortOnUserInput || !wasEmptyBeforeAt) return false;
-        if (hasConnectorMentionInEditor(editor, wanted)) return false;
-        const curNoZw = stripZeroWidth(getEditorPlainText(editor)).trim();
-        const trigNoZw = stripZeroWidth(inserted.insertedText || "@").trim();
-        return curNoZw.length > trigNoZw.length && curNoZw !== trigNoZw;
-      };
 
       const startedAt = Date.now();
       const deadline = startedAt + timeoutMs;
@@ -1031,24 +1246,59 @@ export async function activateGeminiConnector({
     }
 
     const wantedLower = wanted.toLowerCase();
-    let matched = null;
+    const initialMenu = menu;
+    let matched = findMatchedConnectorItem(menu, wantedLower);
     let autoDetected = false;
 
-    if (wantedLower) {
-      const safeApps = menu.apps.filter((it) => !it.isFooterNav);
-      const safeAll = menu.all.filter((it) => !it.isFooterNav && it.section !== "skill");
-      matched =
-        safeApps.find((it) => it.name.toLowerCase() === wantedLower) ||
-        safeAll.find((it) => it.name.toLowerCase() === wantedLower) ||
-        safeApps.find((it) => it.name.toLowerCase().startsWith(wantedLower)) ||
-        safeAll.find((it) => it.name.toLowerCase().startsWith(wantedLower)) ||
-        menu.customApps.find((it) => !it.isFooterNav && it.name.toLowerCase().includes(wantedLower)) ||
-        null;
+    // 新版 Gemini @ 菜单会将 Skill 排在顶部并限制初始展示数量：仅输入 '@' 未必立刻露出目标应用；
+    // 若初筛未找到目标，在 '@' 后补输入过滤词（如 'Gemini' → ' Bridge'）触发官方检索过滤
+    if (!matched && wantedLower && inserted.method !== "reused") {
+      const filterChunks = buildConnectorFilterChunks(wanted);
+      for (let ci = 0; ci < filterChunks.length; ci++) {
+        const chunk = filterChunks[ci];
+        const prevQueryPrefix = inserted.queryPrefix || "@";
+        inserted.queryPrefix = prevQueryPrefix + chunk;
+        inserted.insertedText = inserted.queryPrefix + (inserted.trailingSpace || "");
+        insertQueryChunkAfterAt(editor, doc, chunk, prevQueryPrefix);
+
+        const chunkWaitMs = ci === 0 ? Math.min(850, Math.max(450, timeoutMs)) : 600;
+        const chunkStartedAt = Date.now();
+        const chunkDeadline = chunkStartedAt + chunkWaitMs;
+        let pokedChunk = false;
+        while (Date.now() <= chunkDeadline) {
+          const userEdited = isUserInputInterrupt();
+          if (shouldAbort?.() || userEdited) {
+            if (inserted.insertedText) revertAtTrigger(editor, doc, inserted);
+            dismissFloatingMenus(doc);
+            return { status: "aborted", reason: userEdited ? "user_edited" : "aborted" };
+          }
+          const filteredMenu = extractConnectorMenuCandidates(doc, { allowDocFallback: true });
+          const hit = findMatchedConnectorItem(filteredMenu, wantedLower);
+          if (hit) {
+            menu = filteredMenu;
+            matched = hit;
+            break;
+          }
+          const chunkElapsed = Date.now() - chunkStartedAt;
+          if (!pokedChunk && chunkElapsed >= 220) {
+            pokedChunk = true;
+            try {
+              doc.dispatchEvent?.(new Event("selectionchange"));
+            } catch {}
+            const lastCh = chunk.slice(-1);
+            const ku = makeKeyEvent("keyup", lastCh, "", false);
+            if (ku) editor.dispatchEvent(ku);
+          }
+          await new Promise((r) => setTimeout(r, pollMs));
+        }
+        if (matched) break;
+      }
     }
 
     if (!matched) {
-      const nonBuiltin = menu.all.filter(
-        (it) => !it.isFooterNav && !BUILTIN_GEMINI_APPS.has(it.name.toLowerCase())
+      const fallbackSource = initialMenu || menu;
+      const nonBuiltin = (fallbackSource.all || []).filter(
+        (it) => !it.isFooterNav && it.section !== "skill" && !BUILTIN_GEMINI_APPS.has(it.name.toLowerCase())
       );
       if (nonBuiltin.length > 0) {
         if (inserted.insertedText) revertAtTrigger(editor, doc, inserted);
@@ -1063,7 +1313,9 @@ export async function activateGeminiConnector({
         return {
           status: "not_found",
           wanted,
-          availableApps: menu.all.map((it) => it.name),
+          availableApps: (fallbackSource.all || [])
+            .filter((it) => it.section !== "skill" && !BUILTIN_GEMINI_APPS.has(it.name.toLowerCase()))
+            .map((it) => it.name),
         };
       }
     }
@@ -1089,40 +1341,39 @@ export async function activateGeminiConnector({
       };
     }
 
+    const beforeTextLen = getEditorPlainText(editor).length;
     dispatchSafeClick(matched.el);
     // 等待官方菜单彻底卸载再摘除透明遮罩，避免收尾闪出一帧残影
     const closeDeadline = Date.now() + 180;
+    let menuClosed = false;
     while (Date.now() < closeDeadline) {
-      if (!matched.el.isConnected || extractConnectorMenuCandidates(doc).all.length === 0) break;
+      if (!matched.el.isConnected || extractConnectorMenuCandidates(doc).all.length === 0) { menuClosed = true; break; }
       await new Promise((r) => setTimeout(r, 16));
     }
     // 确认工具芯片确实已落入编辑器，防止菜单假关闭时误报成功并遗留孤立 '@'
+    const hasChipNow = () =>
+      hasConnectorMentionInEditor(editor, matched.name) || Boolean(wanted && hasConnectorMentionInEditor(editor, wanted));
     const chipDeadline = Date.now() + 320;
-    let chipVerified =
-      hasConnectorMentionInEditor(editor, matched.name) ||
-      (wanted && hasConnectorMentionInEditor(editor, wanted));
+    let chipVerified = hasChipNow();
     while (!chipVerified && Date.now() < chipDeadline) {
       if (shouldAbort?.()) break;
       await new Promise((r) => setTimeout(r, 20));
-      chipVerified =
-        hasConnectorMentionInEditor(editor, matched.name) ||
-        (wanted && hasConnectorMentionInEditor(editor, wanted));
+      chipVerified = hasChipNow();
     }
+    const afterRaw = getEditorPlainText(editor);
+    const diag = {
+      matchedId: matched.el?.id || "", matchedTag: matched.el?.tagName?.toLowerCase() || "",
+      matchedRole: matched.el?.getAttribute?.("role") || "", menuCount: menu.all.length, menuClosed,
+      beforeTextLen, afterTextLen: afterRaw.length,
+      hasNameAfter: Boolean(wanted && afterRaw.toLowerCase().includes(wanted.toLowerCase())),
+    };
     if (!chipVerified) {
       if (inserted.insertedText) revertAtTrigger(editor, doc, inserted);
       dismissFloatingMenus(doc);
-      return {
-        status: "click_no_effect",
-        name: matched.name,
-      };
+      return { status: "click_no_effect", name: matched.name, diag };
     }
     moveCaretToEnd(editor, doc);
-
-    return {
-      status: "activated",
-      name: matched.name,
-      autoDetected,
-    };
+    return { status: "activated", name: matched.name, autoDetected, diag };
   } finally {
     if (suppressedOverlay && rootEl?.removeAttribute) {
       rootEl.removeAttribute("data-gb-activating-mention");

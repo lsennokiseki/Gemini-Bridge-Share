@@ -53,6 +53,9 @@
   const AVAILABLE_THINKING_LEVELS_KEY = "gemini_bridge_available_thinking_levels_v1";
   const CURRENT_THINKING_LEVEL_KEY = "gemini_bridge_current_thinking_level_v1";
   const CHAT_MODE_LOCK_TARGET_KEY = "gemini_bridge_chat_mode_lock_target_v1";
+  const CONTEXT_CACHE_KEY = "gb_chat_ctx_cache_v1";
+  const MODEL_TURNS_KEY = "gb_model_turns_v1";
+  const RATE_LIMIT_MARKS_KEY = "gb_rate_limit_marks_v1";
 
   function normalizeChatModeTarget(value) {
     const clean = String(value ?? "").trim().toLowerCase();
@@ -121,9 +124,21 @@
       }
       return sendOp("path.reveal", { path, projectId });
     },
+    resolveFileCard: (fileRef, chatPath) => sendOp("fileCards.resolve", { fileRef, chatPath }),
+    revealFileCard: async (fileRef, chatPath) => {
+      if (!navigator.userActivation?.isActive) {
+        throw Object.assign(new Error("请点击文件卡片上的打开位置按钮。"), { code: "invalid_request" });
+      }
+      return sendOp("fileCards.reveal", { fileRef, chatPath });
+    },
     addWorkspace: (path, name = "", makeDefault = false) => sendOp("projects.add", { path, name, makeDefault }),
     pickWorkspaceFolder: () => sendOp("projects.pick"),
-    getDashboard: () => sendOp("dashboard.get"),
+    getDashboard: (chatPath = null) => sendOp("dashboard.get", chatPath ? { chatPath } : {}),
+    getSessionTicket: (cid, path, lookupOnly = false) =>
+      sendOp("session.ticket", { cid, path, lookupOnly: Boolean(lookupOnly) }),
+    setSessionMode: (cid, path, mode) => sendOp("session.mode", { cid, path, mode }),
+    enqueueNote: (payload) => sendOp("notes.enqueue", payload || {}),
+    cancelNote: (id) => sendOp("notes.cancel", { id }),
     saveProjectPolicy: (projectId, policy, revision) =>
       sendOp("policy.save", { projectId, policy, revision }),
     listApprovals: () => sendOp("approvals.list"),
@@ -132,6 +147,7 @@
     stopCall: (id) => sendOp("calls.stop", { id }),
     setBridgePaused: (paused) => sendOp("bridge.pause", { paused: Boolean(paused) }),
     saveDomSnapshot: (snapshot) => sendOp("dom.snapshot", { snapshot }),
+    saveDebugBundle: (snapshot) => sendOp("debug.bundle", { snapshot }),
     openSidebar: () => sendOp("sidebar.open").catch(() => ({ opened: false })),
     fetchUsageText: (url) => sendOp("usage.fetch", { url }),
     getSkipWebConsent: () => storageGetRaw(SKIP_KEY, false).then(Boolean),
@@ -149,6 +165,7 @@
         PROJECT_ALIASES_KEY,
         value && typeof value === "object" && !Array.isArray(value) ? value : {}
       ),
+    patchProjectAlias: (patch) => sendOp("storage.patchProjectAlias", patch),
     onProjectAliasesChange: (listener) =>
       storageOnChangeRaw(PROJECT_ALIASES_KEY, (v) =>
         listener(v && typeof v === "object" && !Array.isArray(v) ? v : {})
@@ -157,6 +174,7 @@
       storageGetRaw(DEACTIVATED_PATHS_KEY, null).then((v) => (Array.isArray(v) ? v : null)),
     setDeactivatedPaths: (value) =>
       storageSetRaw(DEACTIVATED_PATHS_KEY, Array.isArray(value) ? value.slice(-300) : []),
+    patchDeactivatedPath: (patch) => sendOp("storage.patchDeactivatedPath", patch),
     onDeactivatedPathsChange: (listener) =>
       storageOnChangeRaw(DEACTIVATED_PATHS_KEY, (v) => listener(Array.isArray(v) ? v : [])),
     getChatProjects: () =>
@@ -173,6 +191,7 @@
       }
       return storageSetRaw(CHAT_PROJECTS_KEY, clean);
     },
+    patchChatProject: (patch) => sendOp("storage.patchChatProject", patch),
     onChatProjectsChange: (listener) =>
       storageOnChangeRaw(CHAT_PROJECTS_KEY, (v) =>
         listener(v && typeof v === "object" && !Array.isArray(v) ? v : {})
@@ -245,6 +264,25 @@
       ];
       return () => unsubs.forEach((fn) => fn?.());
     },
+    getContextCache: () =>
+      storageGetRaw(CONTEXT_CACHE_KEY, null).then((v) =>
+        v && typeof v === "object" && !Array.isArray(v) ? v : {}
+      ),
+    setContextCache: (value) =>
+      storageSetRaw(
+        CONTEXT_CACHE_KEY,
+        value && typeof value === "object" && !Array.isArray(value) ? value : {}
+      ),
+    getModelTurns: () =>
+      storageGetRaw(MODEL_TURNS_KEY, null).then((v) => (Array.isArray(v) ? v : [])),
+    setModelTurns: (value) =>
+      storageSetRaw(MODEL_TURNS_KEY, Array.isArray(value) ? value.slice(-2000) : []),
+    onModelTurnsChange: (listener) =>
+      storageOnChangeRaw(MODEL_TURNS_KEY, (v) => listener(Array.isArray(v) ? v : [])),
+    getRateLimitMarks: () =>
+      storageGetRaw(RATE_LIMIT_MARKS_KEY, null).then((v) => (Array.isArray(v) ? v : [])),
+    setRateLimitMarks: (value) =>
+      storageSetRaw(RATE_LIMIT_MARKS_KEY, Array.isArray(value) ? value.slice(-30) : []),
   };
 
   // 允许扩展侧栏主动请求当前 Gemini 标签页读取一次可用模型列表或采集界面结构快照
@@ -276,13 +314,20 @@
             });
           }
           let savedPath = "";
+          let bundlePath = "";
           try {
             const res = await sendOp("dom.snapshot", { snapshot: snap });
             savedPath = res?.path || "logs\\dom_snapshot.json";
           } catch {
             savedPath = "";
           }
-          return { savedPath, snapshot: snap };
+          try {
+            const bundleRes = await sendOp("debug.bundle", { snapshot: snap });
+            bundlePath = bundleRes?.path || "logs\\debug_bundle.json";
+          } catch {
+            bundlePath = "";
+          }
+          return { savedPath, bundlePath, snapshot: snap };
         })()
           .then((data) => sendResponse({ ok: true, data }))
           .catch((err) => sendResponse({ ok: false, error: { message: err?.message || String(err) } }));

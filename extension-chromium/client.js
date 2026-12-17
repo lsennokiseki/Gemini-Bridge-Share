@@ -55,6 +55,7 @@ function normalizeDashboard(raw) {
     paused: Boolean(raw?.paused),
     activeCalls: Array.isArray(raw?.activeCalls) ? raw.activeCalls : [],
     lastToolCall: raw?.lastToolCall ?? null,
+    sessionMcpUsage: raw?.sessionMcpUsage ?? null,
     mode: raw?.mode ?? (IS_LIVE ? "local" : "preview"),
   };
 }

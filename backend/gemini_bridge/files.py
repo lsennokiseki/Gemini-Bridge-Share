@@ -21,9 +21,40 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 from starlette.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
-
 from .platform_files import check_reparse, open_read, pin_parents, set_file_mode, validate_windows_path, windows_move
+from .secret_redactor import assert_no_introduced_redactions
 from .undo_store import capture_snapshot
+
+
+def _utf8_boundary_skip(file, offset: int, data: bytes) -> int:
+    """Return leading continuation bytes to skip when offset splits a valid UTF-8 char."""
+    if offset <= 0 or not data or (data[0] & 0xC0) != 0x80:
+        return 0
+    back = min(3, offset)
+    file.seek(offset - back)
+    win = file.read(back + 3)
+    prev, tail = win[:back], win[back:]
+    cont = next((i for i, b in enumerate(tail[:3]) if (b & 0xC0) != 0x80), min(len(tail), 3))
+    lead = next((i for i in range(len(prev) - 1, -1, -1) if (prev[i] & 0xC0) != 0x80), -1)
+    cand = prev[lead:] + tail[:cont] if lead >= 0 and cont else b""
+    try:
+        return cont if 2 <= len(cand) <= 4 and len(cand.decode("utf-8")) == 1 else 0
+    except UnicodeDecodeError:
+        return 0
+
+
+def validate_write_no_redactions(target: Path, content: str, *, overwrite: bool) -> None:
+    """Check UTF-8 write_file content for newly introduced redaction placeholders."""
+    if not content or "[REDACTED" not in content:
+        return
+    old_text = ""
+    if overwrite and target.is_file():
+        try:
+            if target.stat().st_size <= 8 * 1024 * 1024:
+                old_text = target.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            old_text = ""
+    assert_no_introduced_redactions(content, old_text=old_text, target_path=target)
 
 
 path_bindings = contextvars.ContextVar("bridge_path_bindings", default=None)
@@ -287,13 +318,7 @@ def add_file_tools(
         """List files and folders in a local directory on the user's machine (列出本机目录与本地项目文件，含隐藏文件；优先于云端工作区). Always pass `project` when using relative paths in multi-project setups. Use next_offset to page."""
         return await asyncio.to_thread(_list_directory_sync, path, offset, limit, project)
 
-    def _read_file_sync(
-        path: str,
-        offset: int,
-        max_bytes: int,
-        encoding: Literal["utf8", "base64"],
-        project: str | None,
-    ) -> dict:
+    def _read_file_sync(path: str, offset: int, max_bytes: int, encoding: Literal["utf8", "base64"], project: str | None) -> dict:
         p = resolve_path(path, project)
         if not stat.S_ISREG(p.stat().st_mode):
             raise ValueError("Only regular files may be read.")
@@ -305,6 +330,11 @@ def add_file_tools(
             total_bytes = file_stat.st_size
             file.seek(offset)
             data = file.read(max_bytes + 1)
+            skip = _utf8_boundary_skip(file, offset, data) if encoding == "utf8" else 0
+            if skip:
+                offset += skip
+                file.seek(offset)
+                data = file.read(max_bytes + 1)
         more = len(data) > max_bytes
         data = data[:max_bytes]
         if encoding == "base64":
@@ -322,6 +352,8 @@ def add_file_tools(
             "content": rendered,
             "next_offset": offset + len(data) if more else None,
         }
+        if skip:
+            result["aligned_offset"] = offset
         if more and total_bytes > LARGE_FILE_HINT_BYTES:
             result["hint"] = (
                 f"Large file ({total_bytes} bytes). Avoid reading the whole file into chat via repeated "
@@ -358,6 +390,8 @@ def add_file_tools(
         project: str | None,
     ) -> str:
         p = resolve_path(path, project)
+        if encoding == "utf8":
+            validate_write_no_redactions(p, content, overwrite=overwrite)
         ensure_parent_dir(p)
         data = content.encode("utf-8") if encoding == "utf8" else base64.b64decode(content, validate=True)
         if overwrite and p.exists():

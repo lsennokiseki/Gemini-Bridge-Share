@@ -179,17 +179,28 @@ export function createUsageQuotaController(ctx) {
     });
     card.addEventListener("click", (ev) => ev.stopPropagation());
 
+    const topSlotNodes = ctx.featureRegistry?.renderSlot?.("usage-popover-top") || [];
+    for (const slotNode of topSlotNodes) {
+      if (slotNode) card.append(slotNode);
+    }
+
+    const officialSec = el("div", {
+      class: topSlotNodes.length > 0 ? "gb-usage-official-sec gb-usage-divider" : "gb-usage-official-sec",
+    });
+
     if (state.usageLoading && !state.usageData) {
-      card.append(el("div", { class: "gb-usage-sub", text: "正在读取当前用量…" }));
+      officialSec.append(el("div", { class: "gb-usage-sub", text: "正在读取当前用量…" }));
     } else if (state.usageError) {
-      card.append(el("div", { class: "gb-usage-sub", style: "color:var(--danger,#dc2626);", text: state.usageError }));
+      officialSec.append(
+        el("div", { class: "gb-usage-sub", style: "color:var(--danger,#dc2626);", text: state.usageError })
+      );
     }
 
     if (state.usageData) {
       const list = el("div", { class: "gb-usage-list" });
       if (state.usageData.current) list.append(renderUsageBlock("当前用量", state.usageData.current));
       if (state.usageData.weekly) list.append(renderUsageBlock("每周限额", state.usageData.weekly));
-      card.append(list);
+      officialSec.append(list);
     }
 
     let footText = "";
@@ -198,12 +209,13 @@ export function createUsageQuotaController(ctx) {
       const timeStr = `${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}:${String(t.getSeconds()).padStart(2, "0")}`;
       footText = `${timeStr} 更新`;
     }
-    card.append(
+    officialSec.append(
       el("div", { class: "gb-usage-foot" }, [
         el("span", { text: footText }),
         refreshBtn,
       ])
     );
+    card.append(officialSec);
     return card;
   }
 

@@ -109,7 +109,7 @@ def powershell_job(command):
         ". ([ScriptBlock]::Create($source))\n"
         "if (!$?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }"
     )
-    argv = [binary, "-NoProfile", "-NonInteractive", "-Command", script]
+    argv = [binary, "-NoProfile", "-NonInteractive", "-InputFormat", "None", "-Command", script]
     if os.path.basename(binary).casefold() == "pwsh.exe":
         # A Store shell can start in a different job hierarchy from its launcher.
         # Assign the shell at creation and keep its descendants in that tree.

@@ -86,4 +86,5 @@ foreach ($f in Get-ChildItem tests -Filter "test_*.py") { & "$env:LOCALAPPDATA\G
 | `run_command` 报 `WinError 5` / 控制栏亮「命令执行被拒绝」 | `mcp_trace.jsonl` 与 `approvals` 表 | 查看 `error` 中的 `executable` 与 `cwd`；确认已重启 `gemini-bridge tunnel` 加载 `windows_shell.py` 修复 |
 | 网页端调工具报路径不存在 / `[WinError 2]` | `mcp_trace.jsonl` 的 `args.path` | 检查模型是否拼错路径或超出项目根目录；`write_file` 在项目内会自动建父目录 |
 | 网页端连不上本机 / 超时 | `diagnose.ps1` 第 1~2 节 + `runtime.json` | 隧道重启后 `/mcp` 域名会变，需在 `gemini.google.com/apps` 编辑旧连接更新 URL 并配对 |
+| 网页提示「未能唤起 Gemini @ 菜单」且刷新（`F5`）无效 | 当前账号对应的 `gemini.google.com/apps`（多账号为 `/u/<n>/apps`） | Gemini 网页端未将该账号的自定义应用列表同步进聊天输入框；进入 `/apps` 页面，在「自定义应用」中找到 `Gemini Bridge`，点击 `…` → **「立即使用」** 重新唤醒上下文即可恢复 |
 | 改了前端代码但网页没变化 | `chrome://extensions` 版本号 | 先运行 `sync_to_appdata.ps1`，再到 `chrome://extensions` 点刷新并按 `F5` 刷新 Gemini 页面 |

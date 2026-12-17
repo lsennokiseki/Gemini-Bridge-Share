@@ -49,6 +49,113 @@ def git_has_head(path):
     return True
 
 
+_HINT_MANIFESTS = (
+    "pyproject.toml", "requirements.txt", "setup.py", "pytest.ini",
+    "package.json", "tsconfig.json", "pnpm-lock.yaml", "package-lock.json",
+    "yarn.lock", "Cargo.toml", "go.mod", "Makefile",
+)
+_HINT_DIRS = (
+    "src", "backend", "frontend", "tests", "test", "docs", "scripts",
+    "extension-chromium", "templates",
+)
+_HINT_MAX_BYTES = 600
+
+
+def _hints_byte_len(hints: dict[str, object]) -> int:
+    return len(json.dumps(hints, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _collect_project_hints(checkout: Path) -> dict[str, object]:
+    """Deterministic, zero-shell root-only repository fingerprint (<10ms, <=600 bytes)."""
+    manifests: list[str] = []
+    for name in _HINT_MANIFESTS:
+        candidate = checkout / name
+        try:
+            if not candidate.is_symlink() and candidate.is_file():
+                manifests.append(name)
+        except OSError:
+            continue
+
+    dirs: list[str] = []
+    for name in _HINT_DIRS:
+        candidate = checkout / name
+        try:
+            if not candidate.is_symlink() and candidate.is_dir():
+                dirs.append(name)
+        except OSError:
+            continue
+
+    manifest_set = set(manifests)
+    dir_set = set(dirs)
+    stacks: list[str] = []
+    if manifest_set & {"pyproject.toml", "requirements.txt", "setup.py", "pytest.ini"}:
+        stacks.append("python")
+    if manifest_set & {"package.json", "pnpm-lock.yaml", "package-lock.json", "yarn.lock"}:
+        stacks.append("node")
+    if "tsconfig.json" in manifest_set:
+        stacks.append("typescript")
+    if "Cargo.toml" in manifest_set:
+        stacks.append("rust")
+    if "go.mod" in manifest_set:
+        stacks.append("go")
+
+    npm_scripts: list[str] = []
+    pkg_path = checkout / "package.json"
+    try:
+        if not pkg_path.is_symlink() and pkg_path.is_file() and pkg_path.stat().st_size <= 64 * 1024:
+            pkg_data = json.loads(pkg_path.read_text(encoding="utf-8"))
+            if isinstance(pkg_data, dict) and isinstance(pkg_data.get("scripts"), dict):
+                npm_scripts = [str(k)[:40] for k in list(pkg_data["scripts"].keys())[:12]]
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        npm_scripts = []
+
+    extension_version = ""
+    for rel_parts in (("extension-chromium", "manifest.json"), ("manifest.json",)):
+        try:
+            if len(rel_parts) == 2 and (checkout / rel_parts[0]).is_symlink():
+                continue
+            mf_path = checkout.joinpath(*rel_parts)
+            if not mf_path.is_symlink() and mf_path.is_file() and mf_path.stat().st_size <= 32 * 1024:
+                mf_data = json.loads(mf_path.read_text(encoding="utf-8"))
+                if isinstance(mf_data, dict):
+                    raw_ver = mf_data.get("version_name") or mf_data.get("version")
+                    if isinstance(raw_ver, str) and raw_ver.strip():
+                        extension_version = raw_ver.strip()[:48]
+                        break
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+
+    if ("extension-chromium" in dir_set or extension_version) and "chromium-extension" not in stacks:
+        stacks.append("chromium-extension")
+
+    hints: dict[str, object] = {
+        "manifests": manifests,
+        "dirs": dirs,
+        "stacks": stacks,
+    }
+    if npm_scripts:
+        hints["npm_scripts"] = npm_scripts
+    if extension_version:
+        hints["extension_version"] = extension_version
+
+    while _hints_byte_len(hints) > _HINT_MAX_BYTES:
+        if "npm_scripts" in hints and isinstance(hints["npm_scripts"], list) and hints["npm_scripts"]:
+            hints["npm_scripts"].pop()
+            if not hints["npm_scripts"]:
+                del hints["npm_scripts"]
+        elif manifests:
+            manifests.pop()
+        elif dirs:
+            dirs.pop()
+        elif "extension_version" in hints:
+            del hints["extension_version"]
+        elif stacks:
+            stacks.pop()
+        else:
+            break
+    return hints
+
+
 class Projects:
     """The owner registers trusted checkouts and task commands outside the shared root."""
     def __init__(self, config, root, bridge):
@@ -187,6 +294,7 @@ class Projects:
                 "worktree_count": len(trees),
                 "instructions": [str(p) for p in inst_paths],
                 "instruction_contents": inst_contents,
+                "project_hints": _collect_project_hints(path),
                 "tasks": {k: {"timeout_seconds": v["timeout"]} for k, v in spec["tasks"].items()},
                 "path_rule": "read_lines/apply_patch use this checkout for relative paths. "
                              "Pass the same explicit worktree to each project tool; selection is not shared."}

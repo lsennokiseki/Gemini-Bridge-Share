@@ -9,7 +9,8 @@ from functools import cache
 from pathlib import Path
 
 from .antigravity_sessions import antigravity_db_path
-from .project_edit import Edit, make_edit, read_text, unified
+from .files import validate_write_no_redactions
+from .project_edit import Edit, make_edit, read_text, unified, validate_syntax_memory
 from .project_registry import git
 
 PROJECT_TOOLS = {
@@ -112,7 +113,10 @@ def preview(action, args, scope):
         sha, before = read_text(paths[0])
         if sha != args["expected_sha256"]:
             raise ValueError("Stale sha256; read the file again.")
-        diff = unified(before, make_edit(before, [Edit(**e) for e in args["edits"]]), str(paths[0]))
+        after = make_edit(before, [Edit(**e) for e in args["edits"]], target_path=paths[0])
+        if bool(args.get("check_syntax")):
+            validate_syntax_memory(paths[0], after)
+        diff = unified(before, after, str(paths[0]))
     elif action == "write_file" and args["encoding"] == "utf8":
         if len(args["content"]) <= 96000 and (
             not paths[0].exists() or (paths[0].is_file() and paths[0].stat().st_size <= 96000)
@@ -295,6 +299,8 @@ class Resolver:
                 "create_download_urls": "为每个目标签发一次下载链接。",
             }.get(action, "")
             if action == "write_file":
+                if a.get("encoding") == "utf8":
+                    validate_write_no_redactions(paths[0], a["content"], overwrite=bool(a.get("overwrite")))
                 detail = f"写入 {len(a['content'])} 个{a['encoding']}字符，允许覆盖={a['overwrite']}。"
         elif action in ("git_read", "git_exec"):
             checkout = self.projects.file_path(a["repo_path"])

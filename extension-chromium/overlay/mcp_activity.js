@@ -179,6 +179,7 @@ export function createMcpActivityController(ctx) {
           state.recentMcpCall = null;
           ctx.renderBottom?.();
         }
+        ctx.onGenEnded?.({ path: curPath });
       }
     }
     if (calling !== state.domMcpCalling) {

@@ -1,5 +1,5 @@
 import { findComposerPill, isHomeUrlPath, redactGeminiPath } from "./dom_helpers.js";
-import { findComposerEditor } from "./connector.js";
+import { findComposerEditor, normalizeConnectorName } from "./connector.js";
 
 function shortText(val, maxLen = 60) {
   const s = String(val ?? "").replace(/[\u200b-\u200d\ufeff\s]+/g, " ").trim();
@@ -122,6 +122,83 @@ function sanitizeTraceItem(item) {
   return copy;
 }
 
+function summarizeNodeAttrs(elNode) {
+  const names = [];
+  const dataAttrs = {};
+  const attrs = elNode?.attributes;
+  if (!attrs) return { attrNames: names, dataAttrs };
+  for (let i = 0; i < attrs.length && names.length < 12; i++) {
+    const a = attrs[i];
+    if (!a || !a.name || a.name === "class" || a.name === "style") continue;
+    names.push(a.name);
+    if (a.name.startsWith("data-")) {
+      dataAttrs[a.name] = shortText(a.value || "", 40);
+    }
+  }
+  return { attrNames: names, dataAttrs };
+}
+
+function summarizeChipCandidate(elNode, connLower) {
+  const raw = String(elNode?.textContent ?? "");
+  const clean = normalizeConnectorName(raw);
+  const matchesConnector = Boolean(connLower && clean.toLowerCase().includes(connLower));
+  const { attrNames, dataAttrs } = summarizeNodeAttrs(elNode);
+  const visibleText = raw.replace(/[\u200b-\u200d\ufeff]/g, (ch) => (ch === "\ufeff" ? "[BOM]" : "[ZW]"));
+  const safeLabel =
+    matchesConnector || raw.length <= 24 ? shortText(visibleText, 40) : "[redacted]";
+  return {
+    tag: elNode.tagName?.toLowerCase() || "",
+    id: elNode.id || "",
+    cls: shortText(typeof elNode.className === "string" ? elNode.className : "", 70),
+    role: elNode.getAttribute?.("role") || "",
+    contentEditable: elNode.getAttribute?.("contenteditable") || "",
+    attrNames,
+    dataAttrs,
+    hasBom: raw.includes("\ufeff"),
+    matchesConnector,
+    textLen: raw.length,
+    safeLabel,
+    rect: summarizeRect(elNode),
+  };
+}
+
+function describeEditorStructure(editorNode, effectiveConnectorName = "") {
+  if (!editorNode) return null;
+  const raw = String(editorNode.textContent ?? "");
+  const connLower = normalizeConnectorName(effectiveConnectorName).toLowerCase();
+  const cleanLower = normalizeConnectorName(raw).toLowerCase();
+  const descendants = [...(editorNode.querySelectorAll?.("*") || [])].slice(0, 25);
+  return {
+    tag: editorNode.tagName?.toLowerCase() || "",
+    childElementCount: editorNode.children?.length ?? 0,
+    textLen: raw.length,
+    hasBom: raw.includes("\ufeff"),
+    hasZeroWidth: /[\u200b-\u200d\ufeff]/.test(raw),
+    containsConnectorName: Boolean(connLower && cleanLower.includes(connLower)),
+    inlineNodes: descendants.map((n) => summarizeChipCandidate(n, connLower)),
+  };
+}
+
+function describePillStructure(pillNode, editorNode, effectiveConnectorName = "") {
+  if (!pillNode) return [];
+  const connLower = normalizeConnectorName(effectiveConnectorName).toLowerCase();
+  const out = [];
+  for (const n of pillNode.querySelectorAll?.("*") || []) {
+    if (out.length >= 25) break;
+    if (n.closest?.("[data-gemini-bridge-host]")) continue;
+    if (editorNode && (n === editorNode || editorNode.contains?.(n) || n.contains?.(editorNode))) continue;
+    const item = summarizeChipCandidate(n, connLower);
+    const hasChipHint =
+      item.matchesConnector ||
+      item.hasBom ||
+      Object.keys(item.dataAttrs).some((k) => /mention|chip|tool|app|skill|agent|ext/i.test(k));
+    if (hasChipHint || (item.textLen > 0 && item.textLen <= 24 && item.tag !== "svg" && item.tag !== "path")) {
+      out.push(item);
+    }
+  }
+  return out;
+}
+
 export function collectGeminiDomSnapshot({
   doc = document,
   effectiveConnectorName = "",
@@ -129,6 +206,10 @@ export function collectGeminiDomSnapshot({
   extensionVersion = "",
   consentDiag = null,
   tabSessionId = "",
+  runtimeState = null,
+  fsmSnapshot = null,
+  featureSnapshots = null,
+  lastActivateDiag = null,
 } = {}) {
   const pathname = globalThis.location?.pathname || "/";
   const isHome = isHomeUrlPath(pathname);
@@ -242,6 +323,8 @@ export function collectGeminiDomSnapshot({
       pillCls: shortText(typeof foundPill?.pill?.className === "string" ? foundPill.pill.className : "", 90),
       pillRect: summarizeRect(foundPill?.pill),
       editors,
+      editorStructure: describeEditorStructure(editorNode, effectiveConnectorName),
+      pillStructure: describePillStructure(foundPill?.pill, editorNode, effectiveConnectorName),
     },
     overlayContainer: {
       exists: Boolean(overlayRoot),
@@ -253,5 +336,22 @@ export function collectGeminiDomSnapshot({
     bottomControls,
     consentCards: describeConsentCards(doc, overlayRoot),
     webTraceTail,
+    runtimeState: {
+      path: redactGeminiPath(runtimeState?.path ?? pathname),
+      selectedProjectId: String(runtimeState?.selectedProjectId ?? ""),
+      connectorDraftActive: Boolean(runtimeState?.connectorDraftActive),
+      modelLockPending: Boolean(runtimeState?.modelLockPending),
+      autoActivateAttempted: Boolean(runtimeState?.autoActivateAttempted),
+      drawerOpen: Boolean(runtimeState?.drawerOpen),
+      activeApprovalsCount: Number.isFinite(Number(runtimeState?.activeApprovalsCount))
+        ? Number(runtimeState.activeApprovalsCount)
+        : 0,
+    },
+    fsmSnapshot: fsmSnapshot ?? null,
+    lastActivateDiag: lastActivateDiag ?? null,
+    featureSnapshots:
+      featureSnapshots && typeof featureSnapshots === "object" && !Array.isArray(featureSnapshots)
+        ? featureSnapshots
+        : {},
   };
 }

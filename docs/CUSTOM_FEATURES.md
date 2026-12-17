@@ -1,4 +1,4 @@
-# Gemini Bridge 定制增强功能清单 (`v0.1.2-mod70`)
+# Gemini Bridge 定制增强功能清单 (`v0.1.2-mod89`)
 
 本分享包基于上游 `Sword-New-New/Gemini-Bridge` `v0.1.2`（MIT）进行深度增强，**零新增第三方 Python 依赖**，完全复用上游 `v0.1.2` 的 venv 与运行机制。
 
@@ -6,13 +6,13 @@
 
 ## 1. 前端扩展增强 (`extension-chromium/`)
 
-前端已完成模块化拆分（`bridge_overlay.js` + `overlay/` 下 11 个原生 ESM 模块），主要增强如下：
+前端已完成模块化拆分（`bridge_overlay.js` + `overlay/` 下 26 个原生 ESM 模块，含 `panels/` 与 `features/`），主要增强如下：
 
 1. **全会话与每轮自动挂载 `@Gemini Bridge`（防误触与非项目会话隔离）**
    - 打开 Gemini 首页或具备 Bridge 关联证据的新/历史对话且输入框为空时，自动触发一次 `@Gemini Bridge` 挂载；页面框架就绪即注入（`document_end`），遇到用户开始输入或粘贴正文会自动中止并清理临时 `@`。
    - 用户手动删除 `@Gemini Bridge` 芯片、或未挂载直接发送首条消息时，按整段会话解除激活，不再强行插回或污染普通纯问答会话。
-2. **精准 `@` 浮层识别与防误触**
-   - 仅在 `.cdk-overlay-container` 内识别真正的 `@` 连接菜单，过滤导航栏、技能页与网页问答表单的 `[role="option"]`，彻底消除误跳技能页或静默弹窗问题。
+2. **精准 `@` 浮层识别与防误触（含新版 Base-UI / Lexical 适配）**
+   - 兼容旧版 `.cdk-overlay-container` 与新版 Gemini React + Base-UI `at-mentions-v2` 菜单及 `<span data-at-mention-chip="true">` 标签，过滤导航栏、技能分区与网页问答表单，消除误跳技能页、Skill 挤占失灵与回车误发送问题。
 3. **按会话绑定项目、发前防串台拦截与中文别名**
    - 按会话路径（`/app/<id>`）独立记录绑定项目并持久化到 `chrome.storage.local`；支持记住最近一次手动切换的项目供后续新会话自动沿用，已绑定过的历史会话保持各自隔离。
    - 默认提取目录末级名称作为显示名，支持 8 色圆点区分与在快捷列表中**右键修改中文别名**；首次发消息或切换绑定后自动附带 `[Gemini Bridge 项目: <project_id>]` 提示。
@@ -28,13 +28,16 @@
 7. **侧栏原生文件夹选择器与网页改版快照 (`overlay/ui_panels.js` / `overlay/dom_snapshot.js`)**
    - 侧栏与页内「添加工作目录」表单支持点击「选择…」调用 Windows 原生文件夹对话框。
    - 侧栏内置「采集界面结构（3秒后）」按钮，Gemini 网页改版时可一键导出脱敏 DOM 骨架与确认卡结构到 `%LOCALAPPDATA%\GeminiBridge\logs\dom_snapshot.json` 辅助快速适配。
-8. **高并发与单页长连接性能优化 (`api.js` / `background.js` / `consent_detector.js` / `bridge_overlay.js`)**
+8. **单会话权限收紧、中途插话、交互式文件卡片与上下文用量统计**
+   - 控制栏支持单会话 4 态收紧（`继承` / `只读` / `逐次确认` / `禁用`）与任务执行中途 `note` / `steer` 插话排队；
+   - 回复中的 `GB_FILES_V1` 代码块在流式稳定后自动渲染为可直达本机定位的交互式文件卡片；底栏实时估算会话上下文 Token、分模型近 24 小时发送轮次，并在执行态自动瘦身释放工具名与项目名宽度。
+9. **高并发与单页长连接性能优化 (`api.js` / `background.js` / `consent_detector.js` / `bridge_overlay.js`)**
    - `api.js` 改用 `chrome.runtime.connectNative` 复用持久化 Native Messaging 通道（60 秒空闲自动断开、断线自动重建、15 秒单次超时防死锁），避免高频轮询反复拉起 `cmd.exe + python.exe`；`background.js` 对 `dashboard.get` 增加 450 ms 短缓存与并发合并，并对 `approvals.list` / `activity.list` 做并发去重。
    - `consent_detector.js` 增加零重排快速预筛；`bridge_overlay.js` 为 `scanRevealablePaths` 增加节点级增量缓存，并优化 `refreshAll` 静默比对与轮询调度，消除流式重排与后台多会话串联重绘风暴。
 
 ---
 
-## 2. 后端服务增强 (`backend/gemini_bridge/`，16 个补丁模块)
+## 2. 后端服务增强 (`backend/gemini_bridge/`，35 个补丁模块)
 
 1. **多项目防串台拦截 (`project_registry.py` / `permission_scope.py` / `files.py`)**
    - 为全量文件工具补齐 `project` 参数；注册多个项目时，除 `file_access_scope` 外，省略 `project` 且传相对路径会被直接拦截；省略 `project` 调用 `file_access_scope` 时返回 `project_required` 与项目清单，避免静默泄露默认项目。
@@ -49,11 +52,12 @@
    - 通过 `write_file` 覆写或 `apply_patch` 修改文件前，自动保存快照到独立 Undo 索引（`%LOCALAPPDATA%\GeminiBridge\undo\index.json`），支持通过 `gemini-bridge undo` 或 `scripts/undo_restore.ps1` 查看差异并一键撤回。
 6. **控制面 SQLite WAL 加固与跨对话交接单 (`control_store.py` / `session_handoff.py`)**
    - 控制面数据库统一使用 `WAL` 模式与 10 秒锁等待超时，避免多窗口并发读写报错；新增 `project_handoff`（`save` / `read` / `list` / `close`）工具支持长任务跨会话断点交接。
-7. **全量追踪日志、只读自检与睡眠唤醒自愈 (`service.py` / `scripts/diagnose.ps1` / `scripts/manage_autostart.ps1` / `scripts/run_tunnel_hidden.ps1`)**
-   - 每次 MCP 工具调用写入 `%LOCALAPPDATA%\GeminiBridge\logs\mcp_trace.jsonl`（2 MB 自动滚动），配合 `scripts/diagnose.ps1`（支持按时间/连接/项目/错误过滤与公网探测）一键排查。
-   - `manage_autostart.ps1` 支持注册系统睡眠唤醒事件任务 `GeminiBridgeWakeCheck`，休眠醒来自动探测公网 `/healthz` 并秒级重启 `cloudflared`；支持 `-RestartMcp` 不断隧道平滑重启后端。
-8. **后端工具与控制面全链路异步化 (`files.py` / `project_edit.py` / `permission_engine.py`)**
-   - 将全量文件与补丁工具（`file_access_scope`、`list_directory`、`read_file`、`write_file`、`create_upload_url`、`create_download_url`、`create_directory`、`move_file`、`read_lines`、`apply_patch`）及控制面事务/追踪落盘统一下放 `asyncio.to_thread` 线程池，消除同步 `git` 子进程与磁盘 I/O 对事件循环的阻塞。
+7. **全量追踪日志、三档防泄密脱敏、只读自检与睡眠唤醒自愈 (`service.py` / `secret_redactor.py` / `scripts/diagnose.ps1` / `scripts/manage_autostart.ps1` / `scripts/run_tunnel_hidden.ps1`)**
+   - 每次 MCP 工具调用写入 `%LOCALAPPDATA%\GeminiBridge\logs\mcp_trace.jsonl`（2 MB 自动滚动，附带体量与耗时计量），配合 `secret_redactor.py` 三档脱敏与 `scripts/diagnose.ps1`（支持 `-Summary` 单屏摘要与 `-Bundle` 脱敏排障打包）一键排查。
+   - `manage_autostart.ps1` 支持注册系统睡眠唤醒事件任务 `GeminiBridgeWakeCheck`，休眠醒来自动探测公网 `/healthz` 并秒级重启 `cloudflared`；支持计划任务脱钩平滑重启后端（`-RestartMcp`），不断隧道不误杀。
+8. **零依赖代码大纲、输出压缩与 UTF-8 安全读取 (`code_outline.py` / `output_compact.py` / `files.py` / `git_tools.py` / `file_cards.py`)**
+   - `read_lines` 支持 `symbol="__outline__"` 零依赖提取 Python/JS/TS/PS1/MD/Go/Rust 代码大纲或按符号精准读取；`apply_patch` 支持 `check_syntax=true` 静态语法校验与近似行提示；`git_read(action="diff")` 自动生成符号变更摘要；`run_command` 支持清理 CLIXML/ANSI 噪声与框架感知压缩。
+   - `read_file` 在 `offset > 0` 劈断多字节 UTF-8 字符时自动验证续字节并前移对齐边界；后端存储层已完成按域拆仓（`store/`）与全链路 `asyncio.to_thread` 异步化。
 9. **可选增强与平滑降级**
    - `native_host.py` 的 `projects.pick` 使用标准库 `tkinter`，若环境缺少 Tk 会自动提示手动粘贴路径，不影响服务运行。
    - `service.py` 自动探测 `rtk`，未安装时静默跳过。
@@ -63,6 +67,11 @@
 
 ## 3. 近期版本变更日志
 
+- **`v0.1.2-mod89`（2026-12-17）**：全面适配 Gemini 新版 React + Base-UI + Lexical 界面（识别 `data-at-mention-chip="true"` 与无 `.cdk-overlay-container` 的 `at-mentions-v2` 菜单，排障快照新增编辑器芯片骨架与激活诊断）。
+- **`v0.1.2-mod85`–`mod87`（2026-12-17）**：`read_file` 多字节 UTF-8 切片边界自动对齐；底部灵动岛执行态（含后台调用胶囊）自适应瘦身；`sync_to_appdata.ps1` 同步后自动脱钩平滑拉活 MCP。
+- **`v0.1.2-mod81`–`mod84`（2026-12-17）**：架构防膨胀棘轮与插件插槽落地、激活逻辑状态机化、后端 `control_store` 按域拆仓至 `store/`；新增会话上下文 Token 估算、分模型近 24 小时发送轮次统计与后端 MCP 体量计量。
+- **`v0.1.2-mod76`–`mod80`（2026-12-16）**：新增单会话权限收紧、中途 `note`/`steer` 插话、`GB_FILES_V1` 交互式文件卡片；补全 `@` 菜单 Skill 分区过滤与慢加载状态机退避重试。
+- **`v0.1.2-mod71`–`mod75`（2026-12-15 – 2026-12-16）**：新增三档纯标准库防泄密脱敏、无状态 `GET /mcp` 守卫与优雅退出、打字/IME/外部菜单防打扰、`code_outline` 零依赖代码大纲、`apply_patch` 静态语法校验、终端输出智能压缩与结构化跨对话交接单。
 - **`v0.1.2-mod70`（2026-12-15）**：单页高频连开/高并发性能优化（前端消除流式重排与后台串联重绘风暴、Native Messaging 持久长连接与后台 450 ms 短缓存/并发去重、后端文件工具与控制面全链路 `asyncio.to_thread` 异步化，新增性能与并发回归测试）。
 - **`v0.1.2-mod69`（2026-12-15）**：分享包文档与原地升级指南完善（补充从旧版如 `mod53` 原地升级 SOP、对齐前后端模块说明与脱敏校验）。
 - **`v0.1.2-mod68`（2026-12-15）**：高并发接力与 SQLite 控制面加固（并发命令上限提至 `48` 路、SQLite WAL 与连接统一加固、`read_file` 单次读取上限放宽至 `64 KiB` / 硬上限 `128 KiB`）。

@@ -252,7 +252,25 @@ async function request(op, fields = {}) {
   return reply.data;
 }
 
-export const getDashboard = () => request("dashboard.get");
+export const getDashboard = (chatPath = null) =>
+  request("dashboard.get", chatPath ? { chatPath } : {});
+
+export const getSessionTicket = (cid, path, lookupOnly = false) =>
+  request("session.ticket", { cid, path, lookupOnly: Boolean(lookupOnly) });
+
+export const setSessionMode = (cid, path, mode) =>
+  request("session.mode", { cid, path, mode });
+
+export const enqueueNote = ({ text, mode = "note", scope = "session", cid = "*", sessionPath = null } = {}) =>
+  request("notes.enqueue", {
+    text,
+    mode,
+    scope,
+    cid,
+    ...(sessionPath ? { sessionPath } : {}),
+  });
+
+export const cancelNote = (id) => request("notes.cancel", { id });
 
 export const saveProjectPolicy = (projectId, policy, revision) =>
   request("policy.save", { projectId, policy, revision });
@@ -274,6 +292,12 @@ export const listActivity = (cursor = null) => request("activity.list", { cursor
 
 export const revealPath = (path, projectId = null) => request("path.reveal", { path, projectId });
 
+export const resolveFileCard = (fileRef, chatPath) =>
+  request("fileCards.resolve", { fileRef, chatPath });
+
+export const revealFileCard = (fileRef, chatPath) =>
+  request("fileCards.reveal", { fileRef, chatPath });
+
 export const addWorkspace = (path, name = "", makeDefault = false) =>
   request("projects.add", { path, name, makeDefault });
 
@@ -284,6 +308,8 @@ export const stopCall = (id) => request("calls.stop", { id });
 export const setBridgePaused = (paused) => request("bridge.pause", { paused: Boolean(paused) });
 
 export const saveDomSnapshot = (snapshot) => request("dom.snapshot", { snapshot });
+
+export const saveDebugBundle = (snapshot) => request("debug.bundle", { snapshot });
 
 // 以下为独立桌面伴侣专属桥接调用（浏览器扩展环境不使用）
 export async function getDesktopInfo() {

@@ -8,19 +8,12 @@ import {
   findComposerPill,
   findHomeHeadingEl,
   findModesInfo,
-  hasVisibleChatTurn,
-  isAutoActivateChatPath,
   isHomePage,
   isHomeUrlPath,
   isVisibleRect,
-  redactGeminiPath,
   saveDockHandoff,
 } from "./dom_helpers.js";
-import {
-  findComposerEditor,
-  hasConnectorMentionInEditor,
-  isEditorEmptyForAutoActivate,
-} from "./connector.js";
+import { createActivationFsm } from "./activation_fsm.js";
 
 export function createLayoutShuttleController(ctx) {
   const { transport, doc, win, topHost, bottomHost, topRoot, bottomRoot, state } = ctx;
@@ -35,16 +28,31 @@ export function createLayoutShuttleController(ctx) {
   let lastChatClearance = 0;
   let lastIsHomeMode = isHomePage(doc, null);
   let lastPathname = location.pathname || "/";
-  let hasNavigatedRoute = false;
   let lastStableRect = null;
-  let lastAutoSkipKey = "";
-  let autoActivateTimer = null;
-  const clearAutoActivateTimer = () => {
-    if (autoActivateTimer) {
-      clearTimeout(autoActivateTimer);
-      autoActivateTimer = null;
-    }
-  };
+  let cachedFound = null;
+  const ownFsm = !ctx.activationFsm;
+  const fsm =
+    ctx.activationFsm ||
+    createActivationFsm({
+      doc,
+      getLocation: () => globalThis.location || { pathname: "/" },
+      state,
+      transport,
+      chat: ctx.chat,
+      effectiveConnectorName: () => ctx.effectiveConnectorName?.(),
+      isConnectorActiveNow: () => ctx.isConnectorActiveNow?.(),
+      isUserTypingInComposer: (ms) => ctx.isUserTypingInComposer?.(ms),
+      triggerActivateConnector: (name, opts) => ctx.triggerActivateConnector?.(name, opts),
+      syncConnectorActiveState: (render, opts) => ctx.syncConnectorActiveState?.(render, opts),
+      markChatPathActivated: (p) => ctx.markChatPathActivated?.(p),
+      syncPolicySelection: (r) => ctx.syncPolicySelection?.(r),
+      renderBottom: (s) => ctx.renderBottom?.(s),
+      renderAll: () => ctx.renderAll?.(),
+      appendWebTrace: (ev, detail) => ctx.appendWebTrace?.(ev, detail),
+      isDestroyed: () => ctx.isDestroyed?.(),
+      getCachedPill: () => cachedFound?.pill || null,
+    });
+  if (!ctx.activationFsm) ctx.activationFsm = fsm;
   const shuttleState = {
     active: false,
     targetIsHome: lastIsHomeMode,
@@ -72,7 +80,6 @@ export function createLayoutShuttleController(ctx) {
   let trackUntil = 0;
 
   // 节点与样式缓存：避免动画期间每帧全页 querySelectorAll 与 getComputedStyle 导致主线程掉帧
-  let cachedFound = null;
   let cachedModes = null;
   let cachedHeadingEl = null;
   let cachedBaseZ = 992;
@@ -578,325 +585,14 @@ export function createLayoutShuttleController(ctx) {
     const pathChanged = curPath !== lastPathname;
     if (pathChanged) {
       const prevPath = lastPathname;
-      const prevActivated = ctx.isConnectorActiveNow();
       lastPathname = curPath;
-      hasNavigatedRoute = true;
-      state.projectMismatchPrompt = null;
-      clearAutoActivateTimer();
-      lastAutoSkipKey = "";
       forceRescan = true;
       cachedFound = null;
       cachedModes = null;
-      const homeRedirect =
-        isHomeUrlPath(prevPath) &&
-        !isHomeUrlPath(curPath) &&
-        isAutoActivateChatPath(curPath) &&
-        state.pendingHomeSendAt > 0 &&
-        Date.now() - state.pendingHomeSendAt < 10 * 60 * 1000;
-      let inheritedAct = false;
-      let inheritedDeact = false;
-      let inheritedProj = false;
-      // 仅当首页激活工具且确实发出首条消息跳进具体对话（/app/<id>）时，才将该会话记为已激活；
-      // 若只是在首页挂载后直接点侧边栏切入其他会话，绝不把首页激活状态错绑到切入会话。
-      if (
-        homeRedirect &&
-        !state.pendingHomeDeactivatedTransferAt
-      ) {
-        state.recentHomeRedirectPath = curPath;
-        state.recentHomeRedirectAt = Date.now();
-      } else {
-        state.recentHomeRedirectPath = "";
-        state.recentHomeRedirectAt = 0;
-      }
-      if (
-        homeRedirect &&
-        state.pendingHomeActivatedAt > 0 &&
-        Date.now() - state.pendingHomeActivatedAt < 10 * 60 * 1000 &&
-        !ctx.chat.isChatPathDeactivated(curPath)
-      ) {
-        ctx.markChatPathActivated(curPath);
-        inheritedAct = true;
-        state.pendingHomeActivatedAt = 0;
-        state.pendingHomeSendAt = 0;
-      } else if (
-        isHomeUrlPath(prevPath) &&
-        !isHomeUrlPath(curPath) &&
-        isAutoActivateChatPath(curPath) &&
-        state.pendingHomeDeactivatedTransferAt > 0 &&
-        Date.now() - state.pendingHomeDeactivatedTransferAt < 10 * 60 * 1000
-      ) {
-        ctx.chat.markChatPathDeactivated(curPath);
-        inheritedDeact = true;
-        state.pendingHomeDeactivatedTransferAt = 0;
-        state.pendingHomeSendAt = 0;
-        state.userDeactivatedHome = false;
-      } else if (isHomeUrlPath(curPath)) {
-        if (!isHomeUrlPath(prevPath) || Date.now() - state.turnSendAt > 10000) {
-          state.pendingHomeActivatedAt = 0;
-          state.pendingHomeSendAt = 0;
-          state.pendingHomeDeactivatedTransferAt = 0;
-          state.pendingHomeProjectId = "";
-          state.pendingHomeProjectTransferAt = 0;
-          state.userDeactivatedHome = false;
-        }
-      } else {
-        state.pendingHomeActivatedAt = 0;
-        state.pendingHomeSendAt = 0;
-        state.pendingHomeDeactivatedTransferAt = 0;
-        state.userDeactivatedHome = false;
-      }
-      if (
-        isHomeUrlPath(prevPath) &&
-        !isHomeUrlPath(curPath) &&
-        isAutoActivateChatPath(curPath) &&
-        state.pendingHomeProjectId &&
-        state.pendingHomeProjectTransferAt > 0 &&
-        Date.now() - state.pendingHomeProjectTransferAt < 10 * 60 * 1000
-      ) {
-        const inheritedPid = state.pendingHomeProjectId;
-        const normNew = ctx.chat.normalizeDeactivatedChatPath(curPath);
-        ctx.chat.bindProjectToChatPath(curPath, inheritedPid);
-        inheritedProj = true;
-        if (normNew) state.chatProjectInjected[normNew] = inheritedPid;
-        state.selectedProjectId = inheritedPid;
-        state.pendingHomeProjectId = "";
-        state.pendingHomeProjectTransferAt = 0;
-        ctx.syncPolicySelection(true);
-        ctx.renderAll();
-      } else if (ctx.chat.applyBoundProjectForCurrentPath()) {
-        ctx.renderAll();
-      }
-      state.autoActivateAttempted = false;
-      state.pendingNextTurnActivate = false;
-      const nextActivated = ctx.syncConnectorActiveState(false, { fromNavigation: true, prevPath });
-      if (nextActivated !== prevActivated) {
-        ctx.renderBottom(true);
-      }
-      ctx.appendWebTrace?.("nav_redirect", {
-        from: redactGeminiPath(prevPath),
-        to: redactGeminiPath(curPath),
-        homeRedirect,
-        inheritedAct,
-        inheritedDeact,
-        inheritedProj,
-      });
+      fsm.onRouteChange(prevPath, curPath);
     }
 
-    // 发送消息后输入框重新变空时，重置单轮挂载标记以便下一轮自动补挂
-    if (state.pendingNextTurnActivate) {
-      const elapsed = Date.now() - state.turnSendAt;
-      if (elapsed > 15000) {
-        state.pendingNextTurnActivate = false;
-      } else if (elapsed > 350) {
-        const editorAfterSend = findComposerEditor(doc, cachedFound?.pill || null);
-        if (
-          editorAfterSend &&
-          editorAfterSend.isConnected &&
-          !hasConnectorMentionInEditor(editorAfterSend, ctx.effectiveConnectorName()) &&
-          isEditorEmptyForAutoActivate(editorAfterSend)
-        ) {
-          ctx.syncConnectorActiveState(false, { fromSend: true });
-          state.pendingNextTurnActivate = false;
-          state.autoActivateAttempted = false;
-        }
-      }
-    }
-
-    // 在首页及已确认使用过 Bridge 的会话页每轮输入框为空时自动挂载一次 MCP 连接（非 Bridge 历史会话或已取消会话不再自动打扰）
-    const curDeactivated = isHomeUrlPath(curPath)
-      ? state.userDeactivatedHome
-      : ctx.chat.isChatPathDeactivated(curPath);
-    const hasBridgeEvidenceNow =
-      isHomeUrlPath(curPath) ||
-      (typeof ctx.chat.hasBridgeEvidenceForChat === "function"
-        ? ctx.chat.hasBridgeEvidenceForChat(curPath, doc)
-        : true);
-    const logGateSkip = (reason) => {
-      const skipKey = `${curPath}|${reason}`;
-      if (skipKey === lastAutoSkipKey) return;
-      lastAutoSkipKey = skipKey;
-      ctx.appendWebTrace?.("auto_activate_skip", { reason, phase: "gate" });
-    };
-    if (
-      transport.mode === "extension" &&
-      isAutoActivateChatPath(curPath) &&
-      !state.autoActivateAttempted &&
-      !state.activatingConnector
-    ) {
-      if (!state.deactivatedPathsReady || state.chatProjectsReady === false || !state.dashboard) {
-        logGateSkip("not_ready");
-      } else if (state.transportError) {
-        logGateSkip("transport_error");
-      } else if (state.dashboard.paused) {
-        logGateSkip("paused");
-      } else if (curDeactivated) {
-        logGateSkip("deactivated");
-      } else if (!hasBridgeEvidenceNow) {
-        logGateSkip("no_bridge_evidence");
-      } else if (state.probingModel || doc.documentElement?.hasAttribute?.("data-gb-probing-model")) {
-        logGateSkip("model_lock_busy");
-      } else {
-        const editor = findComposerEditor(doc, cachedFound?.pill || null);
-        if (!editor || !editor.isConnected) {
-          logGateSkip("not_ready");
-        } else if (hasConnectorMentionInEditor(editor, ctx.effectiveConnectorName())) {
-          logGateSkip("already_mentioned");
-        } else if (!isEditorEmptyForAutoActivate(editor)) {
-          logGateSkip("not_empty");
-        } else {
-          lastAutoSkipKey = "";
-          state.autoActivateAttempted = true;
-          const scheduleAutoActivate = (attempt, delayMs) => {
-            clearAutoActivateTimer();
-            autoActivateTimer = setTimeout(async () => {
-              autoActivateTimer = null;
-              if (ctx.isDestroyed()) return;
-              const nowPath = location.pathname || "/";
-              const nowDeactivated = isHomeUrlPath(nowPath)
-                ? state.userDeactivatedHome
-                : ctx.chat.isChatPathDeactivated(nowPath);
-              const nowHasBridgeEvidence =
-                isHomeUrlPath(nowPath) ||
-                (typeof ctx.chat.hasBridgeEvidenceForChat === "function"
-                  ? ctx.chat.hasBridgeEvidenceForChat(nowPath, doc)
-                  : true);
-              const modelBusyNow = Boolean(
-                state.probingModel || doc.documentElement?.hasAttribute?.("data-gb-probing-model")
-              );
-              const nowEditor = findComposerEditor(doc, cachedFound?.pill || null);
-              if (
-                modelBusyNow &&
-                isAutoActivateChatPath(nowPath) &&
-                nowHasBridgeEvidence &&
-                !nowDeactivated &&
-                !state.dashboard?.paused &&
-                attempt < 4
-              ) {
-                ctx.appendWebTrace?.("auto_activate_skip", { reason: "model_lock_busy", phase: "timer" });
-                scheduleAutoActivate(attempt + 1, 260);
-                return;
-              }
-              if (
-                !modelBusyNow &&
-                isAutoActivateChatPath(nowPath) &&
-                nowHasBridgeEvidence &&
-                !nowDeactivated &&
-                !state.dashboard?.paused &&
-                !state.activatingConnector &&
-                (!nowEditor || !nowEditor.isConnected) &&
-                attempt < 2
-              ) {
-                ctx.appendWebTrace?.("auto_activate_skip", { reason: "not_ready", phase: "timer" });
-                scheduleAutoActivate(attempt + 1, 350);
-                return;
-              }
-              if (
-                !modelBusyNow &&
-                isAutoActivateChatPath(nowPath) &&
-                nowHasBridgeEvidence &&
-                !nowDeactivated &&
-                !state.dashboard?.paused &&
-                !state.activatingConnector &&
-                nowEditor &&
-                nowEditor.isConnected &&
-                !hasConnectorMentionInEditor(nowEditor, ctx.effectiveConnectorName()) &&
-                isEditorEmptyForAutoActivate(nowEditor)
-              ) {
-                const res = await ctx.triggerActivateConnector("", {
-                  silent: true,
-                  expectedPath: nowPath,
-                  abortOnUserInput: true,
-                  shouldAbortBeforeInsert: () => {
-                    const p = location.pathname || "/";
-                    const deact = isHomeUrlPath(p) ? state.userDeactivatedHome : ctx.chat.isChatPathDeactivated(p);
-                    const hasEv =
-                      isHomeUrlPath(p) ||
-                      (typeof ctx.chat.hasBridgeEvidenceForChat === "function"
-                        ? ctx.chat.hasBridgeEvidenceForChat(p, doc)
-                        : true);
-                    const ed = findComposerEditor(doc, cachedFound?.pill || null);
-                    return (
-                      ctx.isDestroyed() ||
-                      p !== nowPath ||
-                      !hasEv ||
-                      deact ||
-                      Boolean(state.dashboard?.paused) ||
-                      Boolean(state.probingModel || doc.documentElement?.hasAttribute?.("data-gb-probing-model")) ||
-                      !ed ||
-                      !ed.isConnected ||
-                      hasConnectorMentionInEditor(ed, ctx.effectiveConnectorName()) ||
-                      !isEditorEmptyForAutoActivate(ed)
-                    );
-                  },
-                  shouldAbort: () => {
-                    const p = location.pathname || "/";
-                    const deact = isHomeUrlPath(p) ? state.userDeactivatedHome : ctx.chat.isChatPathDeactivated(p);
-                    const hasEv =
-                      isHomeUrlPath(p) ||
-                      (typeof ctx.chat.hasBridgeEvidenceForChat === "function"
-                        ? ctx.chat.hasBridgeEvidenceForChat(p, doc)
-                        : true);
-                    return ctx.isDestroyed() || p !== nowPath || !hasEv || deact || Boolean(state.dashboard?.paused);
-                  },
-                });
-                ctx.appendWebTrace?.("auto_activate_run", {
-                  attempt,
-                  status: String(res?.status || "unknown"),
-                });
-                if (res?.status === "aborted") {
-                  ctx.appendWebTrace?.("auto_activate_skip", {
-                    reason: res?.reason || "aborted",
-                    phase: "result",
-                  });
-                  if (!ctx.isDestroyed() && attempt < 2 && res?.reason !== "user_edited" && (location.pathname || "/") === nowPath) {
-                    const edNow = findComposerEditor(doc, cachedFound?.pill || null);
-                    const deactNow = isHomeUrlPath(nowPath) ? state.userDeactivatedHome : ctx.chat.isChatPathDeactivated(nowPath);
-                    if (
-                      !deactNow &&
-                      !state.dashboard?.paused &&
-                      edNow &&
-                      edNow.isConnected &&
-                      !hasConnectorMentionInEditor(edNow, ctx.effectiveConnectorName()) &&
-                      isEditorEmptyForAutoActivate(edNow)
-                    ) {
-                      scheduleAutoActivate(attempt + 1, 400);
-                    }
-                  }
-                }
-                if (
-                  !ctx.isDestroyed() &&
-                  attempt < 2 &&
-                  (res?.status === "menu_timeout" || res?.status === "no_editor" || res?.status === "click_no_effect") &&
-                  (location.pathname || "/") === nowPath
-                ) {
-                  scheduleAutoActivate(attempt + 1, 1400);
-                }
-              } else {
-                const timerReason = nowPath !== curPath
-                  ? "aborted"
-                  : !nowHasBridgeEvidence
-                    ? "no_bridge_evidence"
-                    : nowDeactivated
-                      ? "deactivated"
-                      : state.dashboard?.paused
-                        ? "paused"
-                        : modelBusyNow
-                          ? "model_lock_busy"
-                          : !nowEditor || !nowEditor.isConnected || !isAutoActivateChatPath(nowPath) || state.activatingConnector
-                            ? "not_ready"
-                            : hasConnectorMentionInEditor(nowEditor, ctx.effectiveConnectorName())
-                              ? "already_mentioned"
-                              : "not_empty";
-                ctx.appendWebTrace?.("auto_activate_skip", { reason: timerReason, phase: "timer" });
-              }
-            }, delayMs);
-          };
-          const initialDelayMs =
-            !hasNavigatedRoute && isHomeUrlPath(curPath) && !hasVisibleChatTurn(doc) ? 140 : 420;
-          scheduleAutoActivate(0, initialDelayMs);
-        }
-      }
-    }
+    fsm.onDomTick(curPath, cachedFound);
 
     // 低频同步主题与弹窗层 z-index（至多 1.5 秒查一次，绝不在 rAF 中反复调 getComputedStyle）
     if (forceRescan || now - lastMetaScanAt > 1500) {
@@ -1199,7 +895,7 @@ export function createLayoutShuttleController(ctx) {
   }
 
   function destroy() {
-    clearAutoActivateTimer();
+    if (ownFsm) fsm.destroy();
     pillResizeObserver?.disconnect();
     topResizeObserver?.disconnect();
     if (trackRaf) {

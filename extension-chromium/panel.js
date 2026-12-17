@@ -1440,13 +1440,17 @@ async function captureActiveGeminiSnapshot(delaySec = 3) {
       return;
     }
     const savedPath = reply.data?.savedPath || "";
+    const bundlePath = reply.data?.bundlePath || "";
     const snap = reply.data?.snapshot;
     if (snap) {
       try {
         await navigator.clipboard?.writeText?.(JSON.stringify(snap, null, 2));
       } catch {}
     }
-    if (savedPath) {
+    if (savedPath && bundlePath) {
+      state.diagSnapshot.status = "已保存快照与排障现场包";
+      showToast("已保存界面结构快照与排障现场包（logs\\dom_snapshot.json + logs\\debug_bundle.json）");
+    } else if (savedPath) {
       state.diagSnapshot.status = "已保存 logs\\dom_snapshot.json";
       showToast("已保存界面结构快照（logs\\dom_snapshot.json），可直接让 AI 适配");
     } else {

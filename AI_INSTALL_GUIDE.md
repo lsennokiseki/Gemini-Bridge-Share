@@ -1,4 +1,4 @@
-# Gemini Bridge 定制版 AI 辅助安装指南 (`v0.1.2-mod70`)
+# Gemini Bridge 定制版 AI 辅助安装指南 (`v0.1.2-mod89`)
 
 本指南面向协助用户完成部署的 **AI 助手**（以及希望按确定性步骤手动安装的进阶用户）。请严格按阶段顺序推进，每一步均先验证退出码与预期输出再进入下一步。
 
@@ -10,7 +10,7 @@
    - **有本地终端权限（Cursor / Claude Code / Codex / Antigravity / Windsurf 等）**：直接读取文件、在当前分享包根目录运行 PowerShell 命令并核对输出；遇到标有 `【人类操作】` 的浏览器步骤时必须暂停，向用户给出清晰指引并等待回复。
    - **纯对话模式（网页版 Gemini / Claude / ChatGPT）**：严禁假装已执行命令。每次只给出 **1 步** 可直接复制粘贴到 PowerShell 的命令，等用户贴回输出后再判断并推进下一步。
 2. **强制锁定上游版本 `v0.1.2`**：
-   - 本分享包中的 `backend/gemini_bridge/` 是针对上游 `Sword-New-New/Gemini-Bridge` **`v0.1.2`** 的 16 文件增量补丁。
+   - 本分享包中的 `backend/gemini_bridge/` 是针对上游 `Sword-New-New/Gemini-Bridge` **`v0.1.2`** 的 35 文件增量补丁。
    - **严禁**直接运行未锁版本的 `irm .../main/scripts/bootstrap.ps1 | iex`（上游 `main` 分支已演进至不兼容的 `v0.2.x`）。
    - `sync_to_appdata.ps1` 内置强版本门禁：若检测到已安装版本不是 `0.1.2`，会自动中止覆写。
 3. **安全护栏（不可违背）**：
@@ -156,7 +156,7 @@ powershell -ExecutionPolicy Bypass -File ".\sync_to_appdata.ps1"
 
 **Phase 2 验收标准**：
 - 控制台输出 `上游底座版本校验通过: gemini_bridge 0.1.2`。
-- 前端 JS 校验通过（或无 `node` 时平滑提示跳过）、后端 16 个 Python 文件 `py_compile` 通过。
+- 前端 JS 校验通过（或无 `node` 时平滑提示跳过）、后端 35 个 Python 文件 `py_compile` 通过。
 - 输出 `已同步扩展目录 -> ...` 与 `已同步后端文件 -> ...`，退出码为 `0`。
 
 ---
