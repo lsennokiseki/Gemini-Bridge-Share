@@ -1,4 +1,4 @@
-# Gemini Bridge 定制增强功能清单 (`v0.1.2-mod102`)
+# Gemini Bridge 定制增强功能清单 (`v0.1.2-mod106`)
 
 本分享包基于上游 `Sword-New-New/Gemini-Bridge` `v0.1.2`（MIT）进行深度增强，**零新增第三方 Python 依赖**，完全复用上游 `v0.1.2` 的 venv 与运行机制。
 
@@ -38,10 +38,13 @@
     - 收口全部编辑器读写、选区、异步清理与发送重放逻辑，结合三层探测与单次写入原语闭环校验，根治新版 Lexical 下 `@` 残留、项目尾巴重复或丢失；
     - 通过 P0/P1/P2 独占锁、代际中止与发送后冷却消除挂载与发送并发竞态，并以统一自动化作用域守卫取代分散旗标，彻底废除隐式拉黑（仅认显式点击「已激活」取消）；
     - 默认模型锁定升级为全会话防官方切走，支持会话级手动接管、思考等级三维缓存、限流/不可选自动暂停轻提示，并在 `dom_snapshot.json` 中输出挂载耗时瀑布流与编辑器/锁状态。
+11. **防改版加固、模型改名自愈与首页预发口令统计（`mod103`–`mod106`）**
+    - 加固 Lexical 芯片与 `<form>` 内多框优先探测、轮次/流式状态兼容（含 `/agent`）及嵌套模型文本空格解析；抽离统一模型匹配器，在官方模型改名时通过唯一尾部代号兜底匹配并自动自愈已保存的旧目标名，排障轨迹保留 `seenOptions` 便于排查；
+    - 统计层改为批量消费 `recentToolCalls` 配合冷启动水位线、活跃归属门禁、项目强隔离及工具/思考/折叠头节点排除（阈值 `60k / 150k`），并通过首页预发口令 + 单事务原子认领根治新会话首轮漏计与跳转竞态；`dom_snapshot.json` 新增零正文采样的 `conversationDomDiag` 诊断。
 
 ---
 
-## 2. 后端服务增强 (`backend/gemini_bridge/`，35 个补丁模块)
+## 2. 后端服务增强 (`backend/gemini_bridge/`，38 个补丁模块)
 
 1. **多项目防串台拦截 (`project_registry.py` / `permission_scope.py` / `files.py`)**
    - 为全量文件工具补齐 `project` 参数；注册多个项目时，除 `file_access_scope` 外，省略 `project` 且传相对路径会被直接拦截；省略 `project` 调用 `file_access_scope` 时返回 `project_required` 与项目清单，避免静默泄露默认项目。
@@ -62,7 +65,11 @@
 8. **零依赖代码大纲、输出压缩与 UTF-8 安全读取 (`code_outline.py` / `output_compact.py` / `files.py` / `git_tools.py` / `file_cards.py`)**
    - `read_lines` 支持 `symbol="__outline__"` 零依赖提取 Python/JS/TS/PS1/MD/Go/Rust 代码大纲或按符号精准读取；`apply_patch` 支持 `check_syntax=true` 静态语法校验与近似行提示；`git_read(action="diff")` 自动生成符号变更摘要；`run_command` 支持清理 CLIXML/ANSI 噪声与框架感知压缩。
    - `read_file` 在 `offset > 0` 劈断多字节 UTF-8 字符时自动验证续字节并前移对齐边界；后端存储层已完成按域拆仓（`store/`）与全链路 `asyncio.to_thread` 异步化。
-9. **可选增强与平滑降级**
+9. **单文件搜索托管、指令兜底注入与连接诊断（`project_tree.py` / `instruction_delivery.py` / `connection_diagnostics.py` / `output_compact.py` / `git_tools.py`）**
+   - 托管 `project_tree.py` 支持单文件 `under` 搜索并拦截 `.git` 路径段与符号链接；Windows 下 `tree_stamp` 移除 `st_ctime_ns` 减少误报，并放宽安全 Git 子命令（范围 diff、`add`/`restore` 免 `--`、`checkout -b`/`switch --create`、`push -u`）；
+   - 新增纯内存二级原子账本 `InstructionDeliveryLedger`（会话级 + 跨临时会话 600s TTL），跳过 `file_access_scope` 时由只读白名单工具自动兜底注入 `project_instructions`；命令与 Git 输出压缩补充显式 `omitted_chars` 遗漏回执与续取线索；
+   - 新增脱敏环形 `ConnectionTrace` 与鉴权 `GET /healthz/trace` 端点，`scripts/diagnose.ps1` 默认打印最近 10 条连接诊断流水并支持 `-CheckTools`；`store/metrics.py` 与 `store/sessions.py` 扩展 `recentToolCalls` 批量返回及 `/__pending__/*` 预发口令原子认领合并。
+10. **可选增强与平滑降级**
    - `native_host.py` 的 `projects.pick` 使用标准库 `tkinter`，若环境缺少 Tk 会自动提示手动粘贴路径，不影响服务运行。
    - `service.py` 自动探测 `rtk`，未安装时静默跳过。
    - `antigravity_sessions.py` 为可选功能（读取本机 Antigravity 会话库）；未安装 Antigravity 不影响服务启动与其他工具正常使用。
@@ -71,6 +78,10 @@
 
 ## 3. 近期版本变更日志
 
+- **`v0.1.2-mod106`（2026-12-19）**：首页预发口令治本与原子认领（`store/sessions.py`、`native_host.py`、`chat_binding.js`、`activation_fsm.js`），消除新会话首轮无口令竞态；补充 `[data-test-id="model-response"] [aria-busy="true"]` 流式检测与任务折叠头噪声排除。
+- **`v0.1.2-mod105`（2026-12-19）**：上下文统计精准化（`tool_call_metrics` 上限 `200`、新增 `recentToolCalls` 批量返回、冷启动水位线与活跃归属门禁、阈值调整为 `60k / 150k`），并在排障快照中新增脱敏 `conversationDomDiag`。
+- **`v0.1.2-mod104`（2026-12-19）**：抽离共用 `findModelOptionMatch` 统一精确/代号兜底匹配，修复模型改名后误报“限流或额度紧张”并自动自愈存储中的旧目标名；排障轨迹保留 `seenOptions` 基础类型数组。
+- **`v0.1.2-mod103`（2026-12-19）**：前后端防改版加固与诊断增强——前端加固 Lexical 芯片、多框优先、流式轮次兼容及嵌套文本空格解析；后端新增 `project_tree.py` 单文件搜索、`instruction_delivery.py` 二级原子账本兜底注入、`connection_diagnostics.py` 脱敏连接诊断与 `GET /healthz/trace`、显式省略字数回执及安全 Git 放宽。
 - **`v0.1.2-mod101`–`mod102`（2026-12-19）**：完成输入层统一重构，新增 `overlay/editor_adapter.js`、`composer_lock.js`、`mention_menu.js` 与 `project_matcher.js`，建立 P0/P1/P2 独占锁与发送精确决策树并补充原生 CDP 回归夹具；`mod102` 修复 `auto_mount` 自持锁误判为 `locked_by_send` 的回归问题并闭合取消/芯片并发竞态。
 - **`v0.1.2-mod96`–`mod100`（2026-12-19）**：全面适配新版 React + Base-UI + Lexical 界面：实时解析 `已选模型：Neon 中` 按钮、剥离 Material Symbols 图标字形与飞出式思考等级子菜单精确识别；将项目尾巴插入改为单次发射 + 发送前 DOM 校验闭环（消除双尾巴/零尾巴），阻止首页跳转窗口抢跑自动挂载并增强 Lexical `@` 异步回退清理。
 - **`v0.1.2-mod93`–`mod95`（2026-12-18）**：升级默认模型锁定为全会话持续防官方切走（含会话级手动接管、限流自动暂停轻提示）；新增 `overlay/automation_guard.js` 统一作用域守卫、思考等级三维缓存与挂载耗时瀑布流；废除隐式猜测拉黑（仅认显式取消）；修复 `isEditorComposing` 残留卡死问题。

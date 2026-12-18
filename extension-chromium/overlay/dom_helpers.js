@@ -1,3 +1,5 @@
+import { findPromptEditor } from "./editor_adapter.js";
+
 export function sanitizeCommandPrefixes(list) {
   if (!Array.isArray(list)) return [];
   const seen = new Set();
@@ -148,27 +150,24 @@ export function findComposerPill(rootDoc) {
   const explicit = rootDoc.querySelector("[data-gemini-bridge-composer]");
   if (explicit) return { pill: explicit, explicit: true };
 
-  // 优先直接命中 Gemini 输入胶囊主体；会话页若短暂并存多个视图（如首页退出中+缓存旧会话进入），优先选最靠底部的可见输入框
+  const prompt = findPromptEditor(rootDoc);
   const preferLowest = !/^\/(?:u\/\d+\/)?(?:app\/?)?$/.test(location.pathname || "/");
   const maxW = Math.min(window.innerWidth * 0.94, 1000);
   for (const sel of ["input-area-v2", ".text-input-field"]) {
-    let best = null;
-    let bestBottom = -Infinity;
+    let best = null, bestBottom = -Infinity;
     for (const found of rootDoc.querySelectorAll(sel)) {
       const rect = found.getBoundingClientRect();
-      if (isVisibleRect(rect, 220, 34) && rect.width <= maxW) {
-        if (!preferLowest) return { pill: found, explicit: false };
-        if (rect.bottom > bestBottom) {
-          bestBottom = rect.bottom;
-          best = found;
-        }
-      }
+      if (!isVisibleRect(rect, 220, 34) || rect.width > maxW) continue;
+      if (prompt) { if (found.contains?.(prompt)) return { pill: found, explicit: false }; continue; }
+      if (!preferLowest) return { pill: found, explicit: false };
+      if (rect.bottom > bestBottom) { bestBottom = rect.bottom; best = found; }
     }
     if (best) return { pill: best, explicit: false };
   }
 
   // 兜底：从真实可编辑输入框往上找最紧凑的输入胶囊外框（止于 input-container 之前）
-  const boxes = [...rootDoc.querySelectorAll('rich-textarea, [contenteditable="true"][role="textbox"], textarea')];
+  const fallbackBoxes = [...rootDoc.querySelectorAll('rich-textarea, [contenteditable="true"][role="textbox"], textarea')];
+  const boxes = prompt ? [prompt, ...fallbackBoxes] : fallbackBoxes;
   for (const box of boxes) {
     const aria = (box.getAttribute("aria-label") || "").toLowerCase();
     if (aria.includes("搜索") || aria.includes("search")) continue;
@@ -423,12 +422,11 @@ export function redactGeminiPath(pathname) {
 }
 
 export function isAutoActivateChatPath(pathname = location.pathname || "/") {
-  return /^\/(?:u\/\d+\/)?(?:app(?:\/[^/]+)?\/?)?$/.test(pathname);
+  return /^\/(?:u\/\d+\/)?(?:(?:app|agent)(?:\/[^/]+)?\/?)?$/.test(pathname);
 }
 
-
 export function hasVisibleChatTurn(doc) {
-  const turns = doc.querySelectorAll("user-query, model-response");
+  const turns = doc.querySelectorAll('user-query, model-response, [data-test-id="user-query"], [data-test-id="model-response"]');
   if (!turns || turns.length === 0) return false;
   for (const node of turns) {
     if (!node.isConnected) continue;
@@ -530,10 +528,22 @@ export function isBridgeConsentCard(card, allowedNames = []) {
   return allowed.length > 0 && allowed.includes(source);
 }
 
-const USER_MESSAGE_SELECTOR =
-  'user-query, user-query-content, .user-query-container, .query-text, .msg-user, [data-message-author-role="user"]';
-const MODEL_REPLY_SELECTOR =
-  'model-response, message-content, .model-response-text, .msg-model, [data-message-author-role="model"], [data-message-author-role="assistant"]';
+export const USER_MESSAGE_SELECTOR =
+  'user-query, user-query-content, .user-query-container, .query-text, .msg-user, [data-message-author-role="user"], [data-test-id="user-query"]';
+export const MODEL_REPLY_SELECTOR =
+  'model-response, message-content, .model-response-text, .msg-model, [data-message-author-role="model"], [data-message-author-role="assistant"], [data-test-id="model-response"]';
+const USER_TURN_QUERY = 'user-query, user-query-content, .user-query-container, .query-text, [data-message-author-role="user"], [data-test-id="user-query"], section[aria-label]';
+const USER_SECTION_LABEL_RE = /^(?:[你您](?:\s*\(\s*第\s*\d+\s*[轮輪]\s*\))?|You(?:\s*\(\s*Turn\s+\d+\s*\))?)$/i;
+export function queryUserTurns(doc) {
+  const out = [];
+  for (const node of doc?.querySelectorAll?.(USER_TURN_QUERY) || []) {
+    if (node.tagName?.toUpperCase?.() === "SECTION" && node.getAttribute?.("data-message-author-role") !== "user" && node.getAttribute?.("data-test-id") !== "user-query") {
+      if (!node.closest?.("article") || node.closest?.(MODEL_REPLY_SELECTOR) || !USER_SECTION_LABEL_RE.test(String(node.getAttribute?.("aria-label") || "").normalize("NFKC").trim())) continue;
+    }
+    if (!out.at(-1)?.contains?.(node)) out.push(node);
+  }
+  return out;
+}
 
 export function isCodeInModelReply(codeEl) {
   if (!codeEl || typeof codeEl.closest !== "function") return false;

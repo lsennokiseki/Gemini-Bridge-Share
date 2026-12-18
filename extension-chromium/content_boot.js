@@ -134,8 +134,12 @@
     addWorkspace: (path, name = "", makeDefault = false) => sendOp("projects.add", { path, name, makeDefault }),
     pickWorkspaceFolder: () => sendOp("projects.pick"),
     getDashboard: (chatPath = null) => sendOp("dashboard.get", chatPath ? { chatPath } : {}),
-    getSessionTicket: (cid, path, lookupOnly = false) =>
-      sendOp("session.ticket", { cid, path, lookupOnly: Boolean(lookupOnly) }),
+    getSessionTicket: (cid, path, lookupOnly = false, extra = null) =>
+      sendOp("session.ticket", {
+        cid,
+        path,
+        ...(extra?.pending ? { pending: true } : extra?.bindToken ? { bindToken: extra.bindToken } : { lookupOnly: Boolean(lookupOnly) }),
+      }),
     setSessionMode: (cid, path, mode) => sendOp("session.mode", { cid, path, mode }),
     enqueueNote: (payload) => sendOp("notes.enqueue", payload || {}),
     cancelNote: (id) => sendOp("notes.cancel", { id }),
@@ -237,6 +241,7 @@
         Array.isArray(models) ? models.map((x) => String(x ?? "").trim()).filter(Boolean) : []
       ),
     setCurrentModel: (model) => storageSetRaw(CURRENT_MODEL_KEY, String(model ?? "").trim()),
+    setModelLockTarget: (target) => storageSetRaw(MODEL_LOCK_TARGET_KEY, String(target ?? "").trim()),
     setAvailableThinkingLevels: (levels) =>
       storageSetRaw(
         AVAILABLE_THINKING_LEVELS_KEY,

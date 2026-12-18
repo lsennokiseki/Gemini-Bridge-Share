@@ -16,7 +16,8 @@ param(
     [switch]$OnlyErrors,
     [switch]$IncludeSnapshot,
     [switch]$Bundle,
-    [switch]$Summary
+    [switch]$Summary,
+    [switch]$CheckTools
 )
 
 $ErrorActionPreference = "Stop"
@@ -195,6 +196,45 @@ if (Test-Path $RuntimeJson) {
             Write-Host "127.0.0.1:$port 未响应（服务可能未启动或端口已变更）" -ForegroundColor Red
         }
         $client.Close()
+
+        if ($rt.nonce) {
+            try {
+                $diagResp = Invoke-RestMethod -Uri "http://127.0.0.1:$port/healthz/trace" -Headers @{ "X-Gemini-Bridge-Check" = "$($rt.nonce)" } -TimeoutSec 2 -ErrorAction Stop
+                $diagRows = @($diagResp.rows | Select-Object -First 10)
+                if ($diagRows.Count -gt 0) {
+                    Write-Host "[连接诊断流水] 最近 $($diagRows.Count) 条:" -ForegroundColor DarkCyan
+                    foreach ($row in $diagRows) {
+                        Write-Host "  $row"
+                    }
+                } else {
+                    Write-Host "[连接诊断流水] 当前暂无请求记录" -ForegroundColor DarkGray
+                }
+            } catch {
+                Write-Host "[连接诊断流水] 暂不可用（若服务刚同步尚未重启可忽略）: $($_.Exception.Message)" -ForegroundColor Yellow
+            }
+        }
+
+        if ($CheckTools) {
+            $requiredTools = @("file_access_scope", "read_lines", "search_files", "apply_patch", "git_read", "run_command", "list_directory", "read_file")
+            $mcpPathRaw = [string]$rt.mcpPath
+            if ($rt.authMode -eq "secret-url" -and $mcpPathRaw -match '^/mcp/.+') {
+                try {
+                    $rpcBody = '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+                    $rpcResp = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$port$mcpPathRaw" -ContentType "application/json" -Headers @{ "Accept" = "application/json, text/event-stream" } -Body $rpcBody -TimeoutSec 5 -ErrorAction Stop
+                    $names = @($rpcResp.result.tools | ForEach-Object { [string]$_.name })
+                    $missing = @($requiredTools | Where-Object { $names -notcontains $_ })
+                    if ($missing.Count -eq 0) {
+                        Write-Host "[工具名校验] 必须工具全部就绪 ($($requiredTools.Count)/$($requiredTools.Count)，总工具数=$($names.Count))" -ForegroundColor Green
+                    } else {
+                        Write-Host "[工具名校验] 缺失必须工具: $($missing -join ', ')" -ForegroundColor Red
+                    }
+                } catch {
+                    Write-Host "[工具名校验] 调用 tools/list 失败: $($_.Exception.Message)" -ForegroundColor Yellow
+                }
+            } else {
+                Write-Host "[工具名校验] 当前为 $($rt.authMode) 模式，无本地免密令牌，跳过主动调用 tools/list" -ForegroundColor DarkGray
+            }
+        }
 
         $origin = [string]$rt.origin
         if ($origin -match '^https?://') {

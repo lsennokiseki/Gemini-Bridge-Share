@@ -1,5 +1,5 @@
 // Gemini Bridge 侧栏主控逻辑（Firefox sidebar_action 与 Chrome/Edge sidePanel 通用）
-import { doesModelMatch } from "./overlay/model_menu_dom.js";
+import { findModelOptionMatch } from "./overlay/model_menu_dom.js";
 
 import {
   IS_DESKTOP,
@@ -1004,17 +1004,6 @@ function renderDesktopBar() {
   }
 }
 
-function matchSavedOpt(list, target) {
-  const t = String(target || "").trim();
-  if (!t) return null;
-  const low = t.toLowerCase();
-  const direct = list.find((it) => it.value.toLowerCase() === low || doesModelMatch(it.value, t) || doesModelMatch(t, it.value));
-  if (direct) return direct;
-  const tail = t.match(/\b([A-Za-z][A-Za-z0-9.-]{2,})\s*$/);
-  const hits = tail ? list.filter((it) => new RegExp(`\\b${tail[1]}\\b`, "i").test(it.value)) : [];
-  return hits.length === 1 ? hits[0] : null;
-}
-
 function renderModelLockBar() {
   const bar = $("model-lock-bar");
   if (!bar) return;
@@ -1068,7 +1057,12 @@ function renderModelLockBar() {
       seen.add(s.toLowerCase());
       list.push({ value: s, label: s, stale: false });
     }
-    const matchedM = matchSavedOpt(list, target);
+    const modelHit = target ? findModelOptionMatch(list, target, (it) => it.value) : null;
+    const matchedM = modelHit?.option || null;
+    if (modelHit?.viaFallback && list.length >= 2 && matchedM.value !== state.modelLock.target) {
+      state.modelLock.target = matchedM.value;
+      extStorageSet({ [MODEL_LOCK_TARGET_KEY]: matchedM.value });
+    }
     const activeTargetVal = matchedM ? matchedM.value : target;
     if (target && !matchedM) list.push({ value: target, label: `${target}（暂未在网页列表）`, stale: true });
     sel.replaceChildren();
@@ -1106,7 +1100,9 @@ function renderModelLockBar() {
       seenT.add(s.toLowerCase());
       tList.push({ value: s, label: s });
     }
-    const matchedT = matchSavedOpt(tList, thinkingTarget);
+    const matchedT = thinkingTarget
+      ? findModelOptionMatch(tList, thinkingTarget, (it) => it.value)?.option || null
+      : null;
     const activeThinkingVal = matchedT ? matchedT.value : thinkingTarget;
     if (thinkingTarget && !matchedT) tList.push({ value: thinkingTarget, label: `${thinkingTarget}（暂未在网页列表）` });
     tSel.replaceChildren();

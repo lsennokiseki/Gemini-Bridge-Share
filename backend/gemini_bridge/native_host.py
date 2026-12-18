@@ -57,6 +57,7 @@ def dashboard(directory, store, instance, service, chat_path=None):
                 pathReveal=bool(data.get("revealSupported")) and desktop_available(),
                 fileCards=bool(data.get("fileCardsSupported")) and desktop_available(),
                 sessionTickets=True,
+                pendingSessionTickets=True,
                 sessionModes=True,
                 ownerNotes=True,
                 contextMetrics=True,
@@ -77,7 +78,7 @@ def dashboard(directory, store, instance, service, chat_path=None):
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         projects, registry = [], "unavailable"
     summary = store.dashboard(instance) if store else {
-        "paused": False, "connections": [], "policies": [], "pendingCount": 0, "activeCalls": [], "lastToolCall": None,
+        "paused": False, "connections": [], "policies": [], "pendingCount": 0, "activeCalls": [], "lastToolCall": None, "recentToolCalls": [],
     }
     if capabilities.get("command"):
         for row in summary["policies"]:
@@ -171,8 +172,8 @@ def dispatch(request, directory=None):
         fields[op].add("projectId")
     if op == "projects.add":
         fields[op] |= set(request) & {"name", "makeDefault"}
-    if op == "session.ticket" and "lookupOnly" in request:
-        fields[op].add("lookupOnly")
+    if op == "session.ticket":
+        fields[op] |= set(request) & {"lookupOnly", "pending", "bindToken"}
     if op == "notes.enqueue":
         fields[op] |= set(request) & {"mode", "scope", "cid", "sessionPath", "from"}
     if op == "approvals.list" and "cursor" in request:
@@ -239,10 +240,27 @@ def dispatch(request, directory=None):
                 raise Problem("invalid_request", "paused must be a boolean.")
             data = store.set_paused(instance, request["paused"])
         elif op == "session.ticket":
+            has_pending = "pending" in request
+            has_bind = "bindToken" in request
             lookup = request.get("lookupOnly", False)
             if type(lookup) is not bool:
                 raise Problem("invalid_request", "lookupOnly must be a boolean.")
-            data = store.chat_ticket(instance, request["cid"], request["path"], lookup_only=lookup)
+            if has_pending and type(request["pending"]) is not bool:
+                raise Problem("invalid_request", "pending must be a boolean.")
+            if has_bind and (not isinstance(request["bindToken"], str) or not request["bindToken"].strip()):
+                raise Problem("invalid_request", "bindToken must be a non-empty string.")
+            if has_pending and has_bind:
+                raise Problem("invalid_request", "pending and bindToken are mutually exclusive.")
+            if has_pending and request["pending"]:
+                if lookup:
+                    raise Problem("invalid_request", "lookupOnly cannot be combined with pending.")
+                data = store.reserve_pending_ticket(instance, request["cid"])
+            elif has_bind:
+                if lookup:
+                    raise Problem("invalid_request", "lookupOnly cannot be combined with bindToken.")
+                data = store.bind_pending_ticket(instance, request["cid"], request["bindToken"], request["path"])
+            else:
+                data = store.chat_ticket(instance, request["cid"], request["path"], lookup_only=lookup)
         elif op == "session.mode":
             data = store.set_chat_mode(instance, request["cid"], request["path"], request["mode"])
         elif op == "notes.enqueue":

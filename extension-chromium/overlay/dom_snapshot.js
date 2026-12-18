@@ -200,6 +200,126 @@ function describePillStructure(pillNode, editorNode, effectiveConnectorName = ""
   return out;
 }
 
+const DIAG_SELECTORS = {
+  userQueryTag: "user-query",
+  userQueryTestId: '[data-test-id="user-query"]',
+  modelResponseTag: "model-response",
+  modelResponseTestId: '[data-test-id="model-response"]',
+  authorRoleUser: '[data-message-author-role="user"]',
+  authorRoleModel: '[data-message-author-role="model"]',
+  article: "article",
+  sectionAriaLabel: "section[aria-label]",
+  turnStatusStreaming: '[data-turn-status="streaming"]',
+  ariaBusyTrue: '[aria-busy="true"]',
+  remyToolCall: "remy-tool-call",
+  remyConsentCard: "remy-confirmation-card-v2, remy-confirmation-card",
+  toolCallClass: '[class*="tool-call"]',
+  extensionCallClass: '[class*="extension-call"]',
+  modelThoughts: "model-thoughts",
+  thoughtTestId: '[data-test-id*="thought"]',
+  progressIndicators: 'mat-progress-spinner, mat-progress-bar, [role="progressbar"]',
+  stopButton: 'button[aria-label*="Stop" i], button[aria-label*="停止"], button[aria-label*="中断"]',
+  turnRoleAttr: "[data-turn-role]",
+};
+const TOOL_PROGRESS_SKELETON_SEL =
+  'remy-tool-call, remy-confirmation-card-v2, remy-confirmation-card, [class*="tool-call"], [class*="extension-call"], model-thoughts, [data-test-id*="thought"], mat-progress-spinner, mat-progress-bar, [role="progressbar"], [aria-busy="true"]';
+const TURN_SAMPLE_SEL =
+  'user-query, [data-test-id="user-query"], model-response, [data-test-id="model-response"], [data-message-author-role]';
+const TURN_LABEL_PATTERN_RE = /^(你|用户|you|user|gemini|assistant|模型)/i;
+
+function safeQueryAll(root, sel) {
+  try {
+    return [...(root?.querySelectorAll?.(sel) || [])].filter((n) => !isBridgeOrNav(n));
+  } catch {
+    return [];
+  }
+}
+
+function safeAttrToken(val, maxLen = 40) {
+  return shortText(String(val ?? "").replace(/[0-9a-f]{12,}/gi, "<id>").replace(/\d{8,}/g, "<id>"), maxLen);
+}
+
+function topCounts(values, maxEntries = 20) {
+  const map = new Map();
+  for (const raw of values) {
+    if (!raw) continue;
+    map.set(raw, (map.get(raw) || 0) + 1);
+  }
+  return [...map.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, maxEntries)
+    .map(([value, count]) => ({ value, count }));
+}
+
+function countChildTags(node, maxEntries = 10) {
+  return topCounts([...(node?.children || [])].map((c) => c.tagName?.toLowerCase() || ""), maxEntries);
+}
+
+function describeConversationDomDiag(doc, vh = 0) {
+  const selectorCounts = {};
+  for (const [key, sel] of Object.entries(DIAG_SELECTORS)) {
+    selectorCounts[key] = safeQueryAll(doc, sel).length;
+  }
+  const mainEl = safeQueryAll(doc, 'main, [role="main"], infinite-scroller, chat-window')[0] || null;
+  const scope = mainEl || doc;
+  const sectionNodes = safeQueryAll(scope, "section[aria-label]");
+  const safeSectionLabels = sectionNodes.map((n) => {
+    const lbl = shortText(n.getAttribute?.("aria-label") || "", 32);
+    return TURN_LABEL_PATTERN_RE.test(lbl) ? lbl.replace(/\d+/g, "<n>").slice(0, 24) : "<other>";
+  });
+  const customTags = safeQueryAll(scope, "*")
+    .slice(0, 800)
+    .map((n) => n.tagName?.toLowerCase() || "")
+    .filter((t) => t.includes("-") && !t.startsWith("gb-"));
+  // 严禁采样任何 textContent/innerText，仅记录结构标签、安全属性与矩形位置
+  const summarizeSkeleton = (n) => ({
+    tag: n.tagName?.toLowerCase() || "",
+    cls: shortText(typeof n.className === "string" ? n.className : "", 80),
+    role: n.getAttribute?.("role") || "",
+    dataTestId: safeAttrToken(n.getAttribute?.("data-test-id") || ""),
+    authorRole: safeAttrToken(n.getAttribute?.("data-message-author-role") || "", 24),
+    ariaBusy: n.getAttribute?.("aria-busy") || "",
+    dataTurnStatus: safeAttrToken(n.getAttribute?.("data-turn-status") || "", 24),
+    attrNames: summarizeNodeAttrs(n).attrNames,
+    rect: summarizeRect(n),
+    parents: summarizeParentChain(n, 3),
+  });
+  const toolAndProgressSkeleton = safeQueryAll(doc, TOOL_PROGRESS_SKELETON_SEL)
+    .slice(0, 12)
+    .map((n) => {
+      const info = summarizeSkeleton(n);
+      info.inUpperViewport = Boolean(info.rect && vh > 0 && info.rect.y < vh * 0.45);
+      return info;
+    });
+  const turnParents = safeQueryAll(doc, TURN_SAMPLE_SEL)
+    .slice(0, 4)
+    .map((n) => ({ ...summarizeSkeleton(n), childTags: countChildTags(n, 10) }));
+  return {
+    selectorCounts,
+    mainContainer: mainEl
+      ? {
+          tag: mainEl.tagName?.toLowerCase() || "",
+          cls: shortText(typeof mainEl.className === "string" ? mainEl.className : "", 80),
+          role: mainEl.getAttribute?.("role") || "",
+          childCount: mainEl.children?.length ?? 0,
+          attrNames: summarizeNodeAttrs(mainEl).attrNames,
+          rect: summarizeRect(mainEl),
+          childTags: countChildTags(mainEl, 12),
+        }
+      : null,
+    attrDistribution: {
+      dataTestIds: topCounts(safeQueryAll(scope, "[data-test-id]").map((n) => safeAttrToken(n.getAttribute?.("data-test-id"))), 25),
+      dataTurnRoles: topCounts(safeQueryAll(scope, "[data-turn-role]").map((n) => safeAttrToken(n.getAttribute?.("data-turn-role"), 24)), 10),
+      dataTurnStatuses: topCounts(safeQueryAll(scope, "[data-turn-status]").map((n) => safeAttrToken(n.getAttribute?.("data-turn-status"), 24)), 10),
+      dataMessageAuthorRoles: topCounts(safeQueryAll(scope, "[data-message-author-role]").map((n) => safeAttrToken(n.getAttribute?.("data-message-author-role"), 24)), 10),
+      sectionAriaLabels: { total: sectionNodes.length, patterns: topCounts(safeSectionLabels, 8) },
+    },
+    customElementTags: topCounts(customTags, 20),
+    toolAndProgressSkeleton,
+    turnParents,
+  };
+}
+
 export function collectGeminiDomSnapshot({
   doc = document,
   effectiveConnectorName = "",
@@ -338,6 +458,7 @@ export function collectGeminiDomSnapshot({
     menuItems,
     bottomControls,
     consentCards: describeConsentCards(doc, overlayRoot),
+    conversationDomDiag: describeConversationDomDiag(doc, vh),
     webTraceTail,
     runtimeState: {
       path: redactGeminiPath(runtimeState?.path ?? pathname),

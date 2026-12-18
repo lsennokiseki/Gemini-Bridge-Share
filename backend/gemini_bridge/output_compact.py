@@ -153,10 +153,19 @@ def detect_output_framework(combined: str) -> str:
 def _fit_cap(text: str, cap: int) -> str:
     if len(text) <= cap:
         return text
-    suffix = "\n... [truncated]"
+    est_omitted = len(text) - max(0, cap - 72)
+    suffix = f"\n... [truncated {est_omitted} chars; pass compact=false for full output]"
     if cap <= len(suffix) + 16:
-        return safe_trim_head(text, cap)
-    return safe_trim_head(text, cap - len(suffix)) + suffix
+        short_suffix = "\n... [truncated; compact=false]"
+        if cap <= len(short_suffix) + 16:
+            return safe_trim_head(text, cap)
+        return safe_trim_head(text, cap - len(short_suffix)) + short_suffix
+    head = safe_trim_head(text, cap - len(suffix))
+    omitted = max(1, len(text) - len(head))
+    suffix = f"\n... [truncated {omitted} chars; pass compact=false for full output]"
+    if len(head) + len(suffix) > cap:
+        head = safe_trim_head(text, cap - len(suffix))
+    return head + suffix
 
 
 def _select_with_context(lines: list[str], pred, *, context: int = 1, tail: int = 10) -> list[str]:
@@ -370,6 +379,7 @@ def compact_command_output(
             "summary": combined,
             "original_chars": original_chars,
             "compacted_chars": len(combined),
+            "omitted_chars": 0,
             "framework": "generic",
         }
 
@@ -393,11 +403,26 @@ def compact_command_output(
         summary = _fit_cap(summary, cap)
         compacted = True
 
+    omitted_chars = max(0, original_chars - len(summary))
+    if compacted and omitted_chars > 0 and "compact=false" not in summary:
+        receipt = f"\n... [omitted {omitted_chars} chars; pass compact=false for full output]"
+        if len(summary) + len(receipt) <= cap:
+            summary = summary + receipt
+        elif cap > len(receipt) + 16:
+            head = safe_trim_head(summary, cap - len(receipt))
+            omitted_chars = max(omitted_chars, original_chars - len(head))
+            receipt = f"\n... [omitted {omitted_chars} chars; pass compact=false for full output]"
+            if len(head) + len(receipt) > cap:
+                head = safe_trim_head(summary, cap - len(receipt))
+            summary = head + receipt
+        omitted_chars = max(0, original_chars - len(summary))
+
     return {
         "compacted": bool(compacted),
         "summary": summary,
         "original_chars": original_chars,
         "compacted_chars": len(summary),
+        "omitted_chars": omitted_chars,
         "framework": framework,
     }
 

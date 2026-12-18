@@ -1,7 +1,7 @@
 // 唯一编辑器 DOM/选区/写入/清理/发送适配层（严禁同帧双插，支持三层探测与运行时自纠正闭环）。
 export const ENGINE = Object.freeze({ LEXICAL: "lexical", QUILL: "quill", TEXTAREA: "textarea", UNKNOWN: "unknown" });
 const DEFAULT_TAG_PREFIXES = ["[Gemini Bridge 项目:", "[Gemini Bridge 会话:"];
-const MENTION_CHIP_SELECTOR = '[data-at-mention-chip], [data-mention-tool-name], [contenteditable="false"], [class*="mention"], [class*="chip"], [data-mention], [data-extension-name]';
+const MENTION_CHIP_SELECTOR = '[data-at-mention-chip], [data-mention-tool-name], [data-lexical-text="true"][style*="mention-chip-icon"], [data-lexical-decorator="true"], [contenteditable="false"], [class*="mention"], [class*="chip"], [data-mention], [data-extension-name]';
 const STYLEX_TOKEN_RE = /^x[a-z0-9]{5,8}$/;
 const ZW_RE = /[\u200b-\u200d\ufeff]/g;
 const engineCache = new WeakMap();
@@ -65,9 +65,40 @@ export function detectEditorEngine(editor, { pillEl = null } = {}) {
   return { engine: rec.engine, confidence: rec.confidence, workingInsertMethod: rec.workingInsertMethod, workingDeleteMethod: rec.workingDeleteMethod };
 }
 
+const readChipName = (n) =>
+  normalizeName(
+    n.textContent ||
+      n.getAttribute?.("data-mention-tool-name") ||
+      n.getAttribute?.("data-mention") ||
+      n.getAttribute?.("data-extension-name") ||
+      n.getAttribute?.("aria-label") ||
+      ""
+  ).toLowerCase();
+
+export function findPromptEditor(scope) {
+  let best = null, bestBottom = -Infinity;
+  for (const c of scope?.querySelectorAll?.('[data-lexical-editor="true"]') || []) {
+    if (c.getAttribute?.("contenteditable") !== "true") continue;
+    if (!c.closest?.("form") || c.closest?.("[data-gemini-bridge-host]")) continue;
+    const aria = (c.getAttribute?.("aria-label") || "").toLowerCase();
+    if (aria.includes("搜索") || aria.includes("search")) continue;
+    const r = c.getBoundingClientRect?.();
+    const hasSize = r && typeof r.width === "number" && typeof r.height === "number";
+    if (hasSize && r.width === 0 && r.height === 0 && !c.hasAttribute?.("data-gb-test-visible")) continue;
+    const bottom = typeof r?.bottom === "number" && Number.isFinite(r.bottom) ? r.bottom : 0;
+    if (!best || bottom >= bestBottom) { best = c; bestBottom = bottom; }
+  }
+  return best;
+}
+
 export function findComposerEditor(doc, pillEl = null) {
+  const scopes = pillEl?.isConnected ? [pillEl, doc] : [doc];
+  for (const scope of scopes) {
+    const lex = findPromptEditor(scope);
+    if (lex) return lex;
+  }
   const sels = ['[contenteditable="true"][role="textbox"]', 'rich-textarea [contenteditable="true"]', '[contenteditable="true"]', "textarea"];
-  for (const scope of pillEl?.isConnected ? [pillEl, doc] : [doc]) {
+  for (const scope of scopes) {
     for (const sel of sels) {
       for (const c of scope.querySelectorAll?.(sel) || []) {
         if (c.closest?.("[data-gemini-bridge-host]")) continue;
@@ -138,7 +169,7 @@ function locateTextPoint(block, offset, skipZeroWidth) {
   return hit;
 }
 
-const isPlainLexicalSpan = (n) => n?.tagName?.toLowerCase() === "span" && n.getAttribute?.("data-lexical-text") === "true" && !n.hasAttribute?.("data-at-mention-chip") && !n.hasAttribute?.("data-mention-tool-name") && n.getAttribute?.("contenteditable") !== "false";
+const isPlainLexicalSpan = (n) => n?.tagName?.toLowerCase() === "span" && n.getAttribute?.("data-lexical-text") === "true" && !String(n.getAttribute?.("style") || "").includes("mention-chip-icon") && !n.hasAttribute?.("data-at-mention-chip") && !n.hasAttribute?.("data-mention-tool-name") && n.getAttribute?.("contenteditable") !== "false";
 const waitMs = (ms, signal) => (ms <= 0 || signal?.aborted) ? Promise.resolve() : new Promise((resolve) => {
   let done = false;
   const fin = () => { if (done) return; done = true; clearTimeout(t); signal?.removeEventListener?.("abort", fin); resolve(); };
@@ -242,7 +273,7 @@ export function createEditorAdapter({ doc = globalThis.document || null, getPill
     if (new RegExp(`\\ufeff${esc}[^\\ufeff]*\\ufeff`, "i").test(raw)) return true;
     for (const chip of ed.querySelectorAll?.(MENTION_CHIP_SELECTOR) || []) {
       if (chip.getAttribute?.("data-at-mention-chip") === "false") continue;
-      const t = normalizeName(chip.textContent || chip.getAttribute?.("data-extension-name") || "").toLowerCase();
+      const t = readChipName(chip);
       if (t === norm || t.startsWith(norm)) return true;
     }
     return false;
@@ -257,7 +288,7 @@ export function createEditorAdapter({ doc = globalThis.document || null, getPill
       if (node.getAttribute?.("data-at-mention-chip") === "false") continue;
       const tag = node.tagName?.toLowerCase();
       if ((tag === "p" || tag === "div") && node.getAttribute?.("contenteditable") !== "false") continue;
-      const t = normalizeName(node.textContent || node.getAttribute?.("data-extension-name") || "").toLowerCase();
+      const t = readChipName(node);
       if (t !== norm && !t.startsWith(norm)) continue;
       let cur = node;
       while (cur.parentElement && cur.parentElement !== ed) {

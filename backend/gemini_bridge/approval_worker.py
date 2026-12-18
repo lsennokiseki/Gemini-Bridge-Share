@@ -8,6 +8,7 @@ import contextvars
 import json
 import logging
 import time
+from pathlib import Path
 
 import anyio
 
@@ -15,6 +16,7 @@ from mcp import types
 
 from .control_store import Problem
 from .files import before_publish, path_bindings
+from .instruction_delivery import INSTRUCTION_ELIGIBLE_TOOLS, MAX_CHARS_PER_FILE, MAX_TOTAL_CHARS
 from .permission_scope import file_stamp, preview
 
 active_call = contextvars.ContextVar("bridge_authorized_call")
@@ -146,6 +148,49 @@ class ApprovalWorkerMixin:
                 except Exception:
                     logger.exception("Could not list active command jobs")
 
+    def _maybe_attach_instructions(self, cid, name, scope, raw, session, *, is_inline=True):
+        ledger = getattr(self, "instruction_ledger", None)
+        if ledger is None or not is_inline or not isinstance(raw, dict) or name not in INSTRUCTION_ELIGIBLE_TOOLS:
+            return None
+        if name == "file_access_scope" and raw.get("status") == "project_required":
+            return None
+        spec = (self.projects.config.get("projects") or {}).get(scope.project)
+        if not spec:
+            return None
+        with self.store.read_tx() as db:
+            _, policy = self.store.policy(db, cid, scope.project)
+        if policy.get("read") != "allow":
+            return None
+        raw_co = raw.get("checkout") or (raw.get("repo_path") if name == "git_read" else None) or spec["root"]
+        try:
+            checkout = Path(raw_co)
+            if not checkout.is_dir():
+                checkout = Path(spec["root"])
+            bundle = self.projects.collect_instruction_bundle(
+                checkout,
+                spec,
+                max_chars_per_file=MAX_CHARS_PER_FILE,
+                max_total_chars=MAX_TOTAL_CHARS,
+            )
+        except Exception:
+            logger.exception("Could not collect instruction bundle for %s", scope.project)
+            return None
+        if not bundle["items"]:
+            return None
+        session_token = session.get("token") if isinstance(session, dict) else None
+        is_scope_call = name == "file_access_scope"
+        claim = ledger.try_claim(
+            cid,
+            session_token,
+            scope.project,
+            checkout,
+            bundle["content_hash"],
+            is_scope_call=is_scope_call,
+        )
+        if not is_scope_call and claim is not None:
+            raw["project_instructions"] = bundle["items"]
+        return claim
+
     async def _invoke_tool(self, tool, cid, name, args, scope, revision, signature, session=None):
         stamps = {path: stamp for path, stamp, *_ in signature}
 
@@ -192,21 +237,30 @@ class ApprovalWorkerMixin:
         if self.file_cards is not None and isinstance(raw, dict):
             active_sess = session if session is not None else current_session.get()
             await asyncio.to_thread(self.file_cards.publish, name, raw, active_sess)
-        converted = tool.fn_metadata.convert_result(raw)
-        if isinstance(converted, types.CallToolResult):
-            result = converted
-        else:
-            blocks, data = converted if isinstance(converted, tuple) else (converted, None)
-            result = types.CallToolResult(content=blocks, structuredContent=data)
-        if executing_job.get()[1] is None:
-            notes = await asyncio.to_thread(
-                self.store.claim_pending_notes,
-                self._session_cid(cid, session),
-                name,
-                session["token"] if session else None,
-            )
-            return self.attach_notes(result, notes, raw)
-        return result
+        is_inline = executing_job.get()[1] is None
+        inst_claim = await asyncio.to_thread(
+            self._maybe_attach_instructions, cid, name, scope, raw, session, is_inline=is_inline
+        )
+        try:
+            converted = tool.fn_metadata.convert_result(raw)
+            if isinstance(converted, types.CallToolResult):
+                result = converted
+            else:
+                blocks, data = converted if isinstance(converted, tuple) else (converted, None)
+                result = types.CallToolResult(content=blocks, structuredContent=data)
+            if is_inline:
+                notes = await asyncio.to_thread(
+                    self.store.claim_pending_notes,
+                    self._session_cid(cid, session),
+                    name,
+                    session["token"] if session else None,
+                )
+                return self.attach_notes(result, notes, raw)
+            return result
+        except Exception:
+            if inst_claim is not None and getattr(self, "instruction_ledger", None) is not None:
+                self.instruction_ledger.rollback(inst_claim)
+            raise
 
     def remember_handle(self, key, kind, cid, scope):
         with self.store.tx() as db:

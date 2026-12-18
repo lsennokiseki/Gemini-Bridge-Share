@@ -16,6 +16,7 @@ from mcp.server.fastmcp import FastMCP
 
 from .approval_worker import ApprovalWorkerMixin, active_call, current_session, executing_job, last_call_id_box
 from .control_store import Store
+from .instruction_delivery import InstructionDeliveryLedger
 from .mcp_trace import (
     _TRACE_MAX_BYTES,
     _compact_trace_value,
@@ -97,6 +98,7 @@ class Permissions(ApprovalWorkerMixin):
         self.store = Store(path, note_instance=self.instance)
         self.plugins = plugins
         self.file_cards = None
+        self.instruction_ledger = InstructionDeliveryLedger()
         self.resolver = Resolver(projects, self.store, plugins.tools)
         auth.ticket_binding = self.ticket_binding
         mcp.permissions = self

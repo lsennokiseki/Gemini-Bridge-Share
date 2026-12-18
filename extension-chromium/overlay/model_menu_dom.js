@@ -90,6 +90,47 @@ export function doesModelMatch(currentModel, targetModel) {
   return false;
 }
 
+const GENERIC_TAIL_TOKENS = new Set([
+  "high",
+  "low",
+  "medium",
+  "minimal",
+  "max",
+  "min",
+  "mini",
+  "xhigh",
+  "auto",
+  "default",
+  "model",
+  "mode",
+  "level",
+  "new",
+  "beta",
+  "preview",
+]);
+
+export function findModelOptionMatch(
+  options,
+  targetModel,
+  getName = (o) => (typeof o === "string" ? o : o?.name || "")
+) {
+  const t = String(targetModel || "").replace(/\s+/g, " ").trim();
+  if (!t || !Array.isArray(options) || options.length === 0) return null;
+  const low = t.toLowerCase();
+  const exact = options.find((o) => String(getName(o) || "").replace(/\s+/g, " ").trim().toLowerCase() === low);
+  if (exact) return { option: exact, viaFallback: false };
+  const direct =
+    options.find((o) => doesModelMatch(getName(o), t)) || options.find((o) => doesModelMatch(t, getName(o)));
+  if (direct) return { option: direct, viaFallback: false };
+  const tail = t.match(/\b([A-Za-z][A-Za-z0-9.-]{2,})\s*$/);
+  const token = tail ? tail[1].toLowerCase() : "";
+  if (!token || GENERIC_TAIL_TOKENS.has(token)) return null;
+  const esc = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const tokenRe = new RegExp(`(?:^|[\\s·(（/])${esc}(?:$|[\\s·)）])`, "i");
+  const hits = options.filter((o) => tokenRe.test(String(getName(o) || "").replace(/\s+/g, " ").trim()));
+  return hits.length === 1 ? { option: hits[0], viaFallback: true } : null;
+}
+
 export function findModelMenuButton(doc) {
   const candidates = [
     ...doc.querySelectorAll('button[data-test-id="bard-mode-menu-button"], bard-mode-switcher button.input-area-switch'),
@@ -146,6 +187,19 @@ function stripIconLigatures(text) {
     .trim();
 }
 
+function joinElementTextWithSpaces(root) {
+  if (!root) return "";
+  if (!root.childNodes || root.childNodes.length === 0) return String(root.textContent || "");
+  const parts = [];
+  const walk = (n) => {
+    if (!n) return;
+    if (n.nodeType === 3) { const t = String(n.nodeValue ?? "").trim(); if (t) parts.push(t); return; }
+    for (const ch of n.childNodes || []) walk(ch);
+  };
+  walk(root);
+  return parts.length > 0 ? parts.join(" ") : String(root.textContent || "");
+}
+
 function parseButtonModelAndThinking(btn) {
   if (!btn) return { model: "", thinking: "" };
   const primary = btn.querySelector?.(".picker-primary-text")?.textContent?.replace(/\s+/g, " ").trim() || "";
@@ -158,7 +212,7 @@ function parseButtonModelAndThinking(btn) {
     for (const icon of clone.querySelectorAll?.("gem-icon, mat-icon, svg, .picker-secondary-text") ?? []) {
       icon.remove();
     }
-    const txt = stripIconLigatures(clone.textContent || "");
+    const txt = stripIconLigatures(joinElementTextWithSpaces(clone));
     if (txt) return { model: txt, thinking: secondary };
   }
 
@@ -302,7 +356,7 @@ function extractOptionName(itemEl, { includeModelCodename = false } = {}) {
     ) ?? []) {
       junk.remove();
     }
-    const clean = stripIconLigatures(cloneTitle.textContent || "");
+    const clean = stripIconLigatures(joinElementTextWithSpaces(cloneTitle));
     if (clean && !ICON_LIGATURE_SET.has(clean.toLowerCase())) return clean;
   }
 

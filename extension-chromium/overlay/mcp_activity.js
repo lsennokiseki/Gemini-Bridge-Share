@@ -1,5 +1,5 @@
 import { formatAction, formatBarAction, isHighRiskItem } from "../renderers.js";
-import { isVisibleRect, redactGeminiPath } from "./dom_helpers.js";
+import { isHomeUrlPath, isVisibleRect, redactGeminiPath } from "./dom_helpers.js";
 
 const WEB_TRACE_KEY = "gb_web_trace_v1";
 const WEB_TRACE_MAX = 120;
@@ -19,6 +19,11 @@ function sanitizeTraceDetail(detail) {
       out[k] = v.slice(0, 120);
     } else if (typeof v === "number" || typeof v === "boolean" || v === null) {
       out[k] = v;
+    } else if (Array.isArray(v)) {
+      out[k] = v
+        .slice(0, 8)
+        .filter((x) => typeof x === "string" || typeof x === "number" || typeof x === "boolean")
+        .map((x) => (typeof x === "string" ? x.slice(0, 60) : x));
     }
   }
   return out;
@@ -109,7 +114,11 @@ export function createMcpActivityController(ctx) {
     for (const sel of [
       'button[aria-label*="Stop" i]',
       'button[aria-label*="停止"]',
+      'button[aria-label*="中断"]',
       'model-response[aria-busy="true"]',
+      '[data-test-id="model-response"][aria-busy="true"]',
+      '[data-test-id="model-response"] [aria-busy="true"]',
+      '[data-test-id="model-response"][data-turn-status="streaming"]',
     ]) {
       const node = docRef.querySelector?.(sel);
       if (node && isVisibleRect(node.getBoundingClientRect(), 8, 8)) return true;
@@ -119,11 +128,14 @@ export function createMcpActivityController(ctx) {
 
   function scanDomMcpActivity() {
     if (transport.mode !== "extension") return false;
-    const generating = isGeminiGenerating(doc);
+    let generating = isGeminiGenerating(doc);
     let calling = false;
+    const responses = doc.querySelectorAll?.('model-response, [data-test-id="model-response"]') || [];
+    const lastResp = responses[responses.length - 1];
+    if (!generating && lastResp?.getAttribute?.("data-turn-status") === "streaming" && (!lastResp.getBoundingClientRect || isVisibleRect(lastResp.getBoundingClientRect(), 8, 8))) {
+      generating = true;
+    }
     if (generating) {
-      const responses = doc.querySelectorAll?.("model-response") || [];
-      const lastResp = responses[responses.length - 1];
       if (lastResp) {
         const keywords = ["gemini bridge"];
         for (const conn of state.dashboard?.connections ?? []) {
@@ -305,6 +317,14 @@ export function createMcpActivityController(ctx) {
     return { active: false, mode: "idle", risk: "normal", label: null };
   }
 
+  function onRouteChange({ curPath, homeRedirect } = {}) {
+    if (!homeRedirect) return;
+    const nextPath = curPath || globalThis.location?.pathname || "/";
+    if (isHomeUrlPath(nextPath)) return;
+    lastGenPath = nextPath;
+    armResidualWindow(nextPath, 60000);
+  }
+
   function destroy() {
     clearTimeout(recentCallTimer);
     recentCallTimer = null;
@@ -322,6 +342,7 @@ export function createMcpActivityController(ctx) {
     isGeminiGenerating,
     scanDomMcpActivity,
     getActiveMcpSignal,
+    onRouteChange,
     destroy,
   };
 }

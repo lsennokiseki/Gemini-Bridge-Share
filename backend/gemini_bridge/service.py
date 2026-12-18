@@ -14,12 +14,13 @@ from mcp.server.auth.middleware.bearer_auth import RequireAuthMiddleware
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.responses import PlainTextResponse
+from starlette.responses import JSONResponse, PlainTextResponse
 
 from .workspace_admin import WorkspaceAdmin
 from .settings import write_json
 from .antigravity_sessions import add_antigravity_tools
 from .command_runtime import register_commands
+from .connection_diagnostics import ConnectionTrace, TraceMiddleware
 from .file_cards import FILE_CARD_INSTRUCTIONS, FileCards
 from .files import add_file_tools, make_download_handler, make_upload_handler
 from .git_tools import add_git_tools
@@ -275,6 +276,8 @@ def build_app(state, port, origin, *, power=False, plugins=None, nonce, auth_mod
         make_download_handler(auth.consume_download_ticket, authorize=permissions.verify_ticket)
     )
 
+    connection_trace = ConnectionTrace()
+
     @mcp.custom_route("/healthz", methods=["GET"])
     async def health(request):
         # The native host reads this nonce from state readable by the local owner only.
@@ -285,11 +288,20 @@ def build_app(state, port, origin, *, power=False, plugins=None, nonce, auth_mod
             "X-Gemini-Bridge-Catalog": origin,
         })
 
+    @mcp.custom_route("/healthz/trace", methods=["GET"])
+    async def health_trace(request):
+        header = request.headers.get("x-gemini-bridge-check") or ""
+        if not nonce or not hmac.compare_digest(header, nonce):
+            return PlainTextResponse("Not found.", status_code=404, headers={"Cache-Control": "no-store"})
+        return JSONResponse({"rows": connection_trace.snapshot()}, headers={"Cache-Control": "no-store"})
+
     app = mcp.streamable_http_app()
     _install_stateless_get_guard(app, mcp.settings.streamable_http_path)
     if auth_mode == "secret-url" and active_secret and secret_cid:
         app.add_middleware(_SecretUrlAuthMiddleware, secret=active_secret, connection_id=secret_cid)
     permissions.attach(app)
+    app.state.connection_trace = connection_trace
+    app.add_middleware(TraceMiddleware, trace=connection_trace)
     original_lifespan = app.router.lifespan_context
 
     admin = WorkspaceAdmin(

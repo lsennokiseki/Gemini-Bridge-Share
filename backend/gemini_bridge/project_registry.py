@@ -1,5 +1,6 @@
 import contextvars
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 import subprocess
@@ -247,6 +248,62 @@ class Projects:
             raise PermissionError("Path must stay in the selected checkout, outside .git.")
         return p
 
+    def collect_instruction_bundle(self, checkout, spec, *, max_chars_per_file=12000, max_total_chars=None):
+        """Scan project instruction files, return bounded items plus raw-content SHA-256."""
+        auto_names = ("AGENTS.md", "Agents.md", "GEMINI.md", "CLAUDE.md")
+        inst_paths = []
+        seen_inst = set()
+        for p in (spec.get("instructions") or ()):
+            resolved = self.path(checkout, p)
+            key = os.path.normcase(str(resolved))
+            if key not in seen_inst:
+                seen_inst.add(key)
+                inst_paths.append(resolved)
+        for fname in auto_names:
+            candidate = checkout / fname
+            try:
+                if candidate.is_file():
+                    resolved = self.path(checkout, fname)
+                    key = os.path.normcase(str(resolved))
+                    if key not in seen_inst:
+                        seen_inst.add(key)
+                        inst_paths.append(resolved)
+            except OSError:
+                continue
+        digest = hashlib.sha256()
+        items = []
+        remaining = max_total_chars
+        for ip in inst_paths:
+            try:
+                if not ip.is_file():
+                    continue
+                full_text = ip.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            digest.update(os.fsencode(str(ip)))
+            digest.update(b"\0")
+            digest.update(full_text.encode("utf-8", errors="replace"))
+            digest.update(b"\0")
+            if remaining is not None and remaining <= 0:
+                continue
+            limit = max_chars_per_file if remaining is None else min(max_chars_per_file, remaining)
+            truncated = len(full_text) > limit
+            if truncated:
+                omitted = len(full_text) - limit
+                if max_total_chars is None:
+                    text = full_text[:limit] + "\n...[truncated]"
+                else:
+                    text = (
+                        full_text[:limit]
+                        + f"\n...[truncated: omitted {omitted} chars; call read_lines(path=..., project=...) for full rules]"
+                    )
+            else:
+                text = full_text
+            if remaining is not None:
+                remaining -= min(len(full_text), limit)
+            items.append({"path": str(ip), "content": text, "truncated": truncated})
+        return {"paths": [str(p) for p in inst_paths], "items": items, "content_hash": digest.hexdigest()}
+
     def describe(self, project=None, worktree=None):
         name, spec, path = self.select(project, worktree, allow_default=True)
         if (path / ".git").exists() and find_git():
@@ -257,43 +314,14 @@ class Projects:
             trees = self.checkouts(self.guard(spec["root"]))
         else:
             head, branch, changes, trees = None, None, [], {}
-        auto_names = ("AGENTS.md", "Agents.md", "GEMINI.md", "CLAUDE.md")
-        inst_paths = []
-        seen_inst = set()
-        for p in spec["instructions"]:
-            resolved = self.path(path, p)
-            key = os.path.normcase(str(resolved))
-            if key not in seen_inst:
-                seen_inst.add(key)
-                inst_paths.append(resolved)
-        for fname in auto_names:
-            candidate = path / fname
-            try:
-                if candidate.is_file():
-                    resolved = self.path(path, fname)
-                    key = os.path.normcase(str(resolved))
-                    if key not in seen_inst:
-                        seen_inst.add(key)
-                        inst_paths.append(resolved)
-            except OSError:
-                continue
-        inst_contents = []
-        for ip in inst_paths:
-            try:
-                if ip.is_file():
-                    text = ip.read_text(encoding="utf-8", errors="replace")
-                    if len(text) > 12000:
-                        text = text[:12000] + "\n...[truncated]"
-                    inst_contents.append({"path": str(ip), "content": text})
-            except OSError:
-                continue
+        bundle = self.collect_instruction_bundle(path, spec, max_chars_per_file=12000, max_total_chars=None)
         return {"project": name, "registered_projects": list(self.config["projects"]),
                 "checkout": str(path), "default_checkout": spec["root"], "branch": branch, "head": head,
                 "changes": changes[:80], "change_count": len(changes),
                 "worktrees": [{"path": str(p), "branch": b} for p, b in list(trees.items())[:64]],
                 "worktree_count": len(trees),
-                "instructions": [str(p) for p in inst_paths],
-                "instruction_contents": inst_contents,
+                "instructions": bundle["paths"],
+                "instruction_contents": [{"path": x["path"], "content": x["content"]} for x in bundle["items"]],
                 "project_hints": _collect_project_hints(path),
                 "tasks": {k: {"timeout_seconds": v["timeout"]} for k, v in spec["tasks"].items()},
                 "path_rule": "read_lines/apply_patch use this checkout for relative paths. "

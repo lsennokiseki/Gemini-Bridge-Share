@@ -21,6 +21,7 @@ import {
   safeTapClick,
   sendEscape,
   doesModelMatch,
+  findModelOptionMatch,
   findModelMenuButton,
   readCurrentModelFromButton,
   readCurrentThinkingFromButton,
@@ -33,6 +34,7 @@ import {
 
 export {
   doesModelMatch,
+  findModelOptionMatch,
   findModelMenuButton,
   readCurrentModelFromButton,
   readCurrentThinkingFromButton,
@@ -108,6 +110,8 @@ export function createModelLockController(ctx) {
       'button[aria-label*="Stop" i]',
       'button[aria-label*="停止"]',
       'model-response[aria-busy="true"]',
+      '[data-test-id="model-response"][aria-busy="true"]',
+      '[data-test-id="model-response"][data-turn-status="streaming"]',
     ]) {
       const node = doc.querySelector?.(sel);
       if (node && isVisibleRect(node.getBoundingClientRect?.(), 8, 8)) return true;
@@ -399,16 +403,6 @@ export function createModelLockController(ctx) {
     ...extra,
   });
 
-  const findOptionMatch = (opts, want) => {
-    const low = want.toLowerCase();
-    return (
-      opts.find((o) => o.name.toLowerCase() === low) ||
-      opts.find((o) => doesModelMatch(o.name, want)) ||
-      opts.find((o) => doesModelMatch(want, o.name)) ||
-      null
-    );
-  };
-
   async function waitPanelClosed(btn, ms = 320) {
     const closeDeadline = Date.now() + ms;
     while (Date.now() < closeDeadline) {
@@ -460,12 +454,16 @@ export function createModelLockController(ctx) {
         }
 
         const wantModel = String(switchToTarget || "").trim();
+        const matchTarget = wantModel || config.target;
+        const matchedHit = matchTarget && options.length > 0 ? findModelOptionMatch(options, matchTarget) : null;
+        if (matchedHit?.viaFallback) {
+          syncStringField("target", "setModelLockTarget", matchedHit.option.name);
+        }
         let switchedModel = false;
         let targetUnavailable = false;
-        if (wantModel && options.length > 0 && !doesModelMatch(currentBefore, wantModel)) {
-          const matched = findOptionMatch(options, wantModel);
-          if (matched?.el) {
-            safeInstantClick(matched.el);
+        if (wantModel && options.length > 0 && !doesModelMatch(currentBefore, matchedHit?.option?.name || wantModel)) {
+          if (matchedHit?.option?.el) {
+            safeInstantClick(matchedHit.option.el);
             switchedModel = true;
             await waitPanelClosed(btn);
             await new Promise((r) => setTimeout(r, 110));
@@ -518,7 +516,7 @@ export function createModelLockController(ctx) {
                   }
                 }
                 if (wantThinking && !doesModelMatch(selOpt?.name || "", wantThinking)) {
-                  const matchedLevel = findOptionMatch(sub.options, wantThinking);
+                  const matchedLevel = findModelOptionMatch(sub.options, wantThinking)?.option || null;
                   if (matchedLevel?.el) {
                     safeInstantClick(matchedLevel.el);
                     switchedThinking = true;
@@ -712,7 +710,7 @@ export function createModelLockController(ctx) {
           seenOptions: Array.isArray(res?.seenOptions) ? res.seenOptions.slice(0, 8) : [],
         });
         if (res?.targetUnavailable && config.target) {
-          ctx.showToast?.(`目标模型「${config.target}」当前暂不可选（可能限流或额度紧张），本轮已暂停自动切回`, "info");
+          ctx.showToast?.(`目标模型「${config.target}」当前暂不可选（可能已改名、限流或额度紧张），本轮已暂停自动切回`, "info");
         } else if (res?.thinkingUnavailable && config.thinkingTarget) {
           ctx.showToast?.(`思考等级「${config.thinkingTarget}」当前暂不可选，本轮已暂停自动切换`, "info");
         }

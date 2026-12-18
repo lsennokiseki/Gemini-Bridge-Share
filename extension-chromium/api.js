@@ -255,8 +255,12 @@ async function request(op, fields = {}) {
 export const getDashboard = (chatPath = null) =>
   request("dashboard.get", chatPath ? { chatPath } : {});
 
-export const getSessionTicket = (cid, path, lookupOnly = false) =>
-  request("session.ticket", { cid, path, lookupOnly: Boolean(lookupOnly) });
+export const getSessionTicket = (cid, path, lookupOnly = false, extra = null) =>
+  request("session.ticket", {
+    cid,
+    path,
+    ...(extra?.pending ? { pending: true } : extra?.bindToken ? { bindToken: extra.bindToken } : { lookupOnly: Boolean(lookupOnly) }),
+  });
 
 export const setSessionMode = (cid, path, mode) =>
   request("session.mode", { cid, path, mode });

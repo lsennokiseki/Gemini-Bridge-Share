@@ -172,7 +172,7 @@ def _truncate(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     trimmed = safe_trim_head(text, limit)
-    return trimmed + f"\n...(truncated {len(text) - len(trimmed)} chars)..."
+    return trimmed + f"\n...(truncated {len(text) - len(trimmed)} chars; pass max_output_chars=32000 or narrow args)..."
 
 
 def _run_git_sync(

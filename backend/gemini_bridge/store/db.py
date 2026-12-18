@@ -11,6 +11,7 @@ SESSION_MODES = frozenset({"inherit", "readonly", "ask", "disabled"})
 KEYS = {"read", "write", "delete", "push", "power"}
 TTL = 600
 _CHAT_PATH_RE = re.compile(r"^/(?:u/\d+/)?app/[\w-]{1,160}$")
+_PENDING_PATH_PREFIX = "/__pending__/"
 _TICKET_RE = re.compile(r"^GB-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$")
 
 _REQUIRED_SCHEMA_OBJECTS = frozenset({

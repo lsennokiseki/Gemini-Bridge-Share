@@ -1,4 +1,4 @@
-import { isCodeInModelReply } from "./dom_helpers.js";
+import { isCodeInModelReply, MODEL_REPLY_SELECTOR } from "./dom_helpers.js";
 import { svgIcon } from "./styles.js";
 
 const FILE_CARD_REF_RE = /^gbf_[0-9a-f]{32}$/;
@@ -144,19 +144,16 @@ export function createFileCardsController(ctx) {
   }
 
   function isReplyStillGenerating(node) {
-    const resp = node?.closest?.("model-response");
-    if (resp?.getAttribute?.("aria-busy") === "true") return true;
+    const resp = node?.closest?.('model-response, [data-test-id="model-response"]');
+    if (resp?.getAttribute?.("aria-busy") === "true" || resp?.getAttribute?.("data-turn-status") === "streaming") return true;
     if (!ctx.mcpActivity?.isGeminiGenerating?.()) return false;
     if (!resp) return true;
-    const allResp = doc.querySelectorAll?.("model-response") || [];
+    const allResp = doc.querySelectorAll?.('model-response, [data-test-id="model-response"]') || [];
     return allResp.length > 0 && allResp[allResp.length - 1] === resp;
   }
 
   function isBlockStable(preEl, rawText) {
-    const replyNode =
-      preEl.closest?.(
-        'model-response, message-content, .model-response-text, .msg-model, [data-message-author-role="model"], [data-message-author-role="assistant"]'
-      ) || preEl;
+    const replyNode = preEl.closest?.(MODEL_REPLY_SELECTOR) || preEl;
     const now = nowFn();
     const sig = `${(replyNode.textContent || "").length}:${rawText.length}`;
     if (isReplyStillGenerating(preEl)) {

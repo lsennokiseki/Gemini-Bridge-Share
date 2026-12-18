@@ -1,4 +1,4 @@
-import { isHomeUrlPath } from "./dom_helpers.js";
+import { isHomeUrlPath, MODEL_REPLY_SELECTOR, queryUserTurns } from "./dom_helpers.js";
 import { normalizeConnectorName } from "./mention_menu.js";
 import { createEditorAdapter } from "./editor_adapter.js";
 import {
@@ -14,6 +14,7 @@ const HOME_PROJECT_KEY = "gemini_bridge_home_project_v1";
 const PROJECT_TAG_PREFIX = "[Gemini Bridge 项目:";
 const SESSION_TAG_PREFIX = "[Gemini Bridge 会话:";
 const SESSION_PATH_RE = /^\/app\/[\w-]{1,160}$/;
+const PENDING_TICKET_TTL_MS = 12 * 3600_000;
 const PROJ_COLOR_COUNT = 8;
 
 const readLocal = (key, parseJson = false, fallback = null) => {
@@ -32,7 +33,10 @@ export function createChatBindingController(ctx) {
   const adapter = ctx.editorAdapter || createEditorAdapter({ doc });
   if (!state.sessionTickets || typeof state.sessionTickets !== "object") state.sessionTickets = {};
   if (!state.sessionTicketInjected || typeof state.sessionTicketInjected !== "object") state.sessionTicketInjected = {};
+  if (!state.pendingBindInflight || typeof state.pendingBindInflight !== "object") state.pendingBindInflight = {};
   const sessionTicketInflight = new Map();
+  let pendingHomeTicketInflight = null;
+  let pendingHomeTicketInflightCid = "";
   const isObj = (v) => Boolean(v && typeof v === "object" && !Array.isArray(v));
   const rawAliases = readLocal(PROJECT_ALIASES_KEY, true, {});
   let projectAliases = isObj(rawAliases) ? rawAliases : {};
@@ -258,6 +262,101 @@ export function createChatBindingController(ctx) {
     return req;
   }
 
+  const isFreshPendingHomeTicket = (ticket, cid = "") =>
+    Boolean(
+      ticket &&
+      typeof ticket.token === "string" &&
+      ticket.token &&
+      Number.isFinite(ticket.reservedAt) &&
+      Date.now() - ticket.reservedAt < PENDING_TICKET_TTL_MS &&
+      (!cid || !ticket.cid || ticket.cid === cid)
+    );
+
+  function ensurePendingHomeTicket() {
+    if (!isHomeUrlPath(location.pathname || "/") || state.userDeactivatedHome) return Promise.resolve(null);
+    const dash = state.dashboard;
+    if (!dash?.capabilities?.pendingSessionTickets || typeof transport.getSessionTicket !== "function") {
+      return Promise.resolve(null);
+    }
+    const cid = getActiveSessionConnectionId(dash);
+    if (!cid) return Promise.resolve(null);
+    if (isFreshPendingHomeTicket(state.pendingHomeSessionTicket, cid)) {
+      return Promise.resolve(state.pendingHomeSessionTicket);
+    }
+    state.pendingHomeSessionTicket = null;
+    if (pendingHomeTicketInflight && pendingHomeTicketInflightCid === cid) return pendingHomeTicketInflight;
+    const reqCid = cid;
+    const req = Promise.resolve(transport.getSessionTicket(reqCid, "/", false, { pending: true }))
+      .then((res) => {
+        if (ctx.isDestroyed?.() || !res?.sessionToken) return null;
+        if (!isHomeUrlPath(location.pathname || "/") || state.userDeactivatedHome) return null;
+        if (getActiveSessionConnectionId(state.dashboard) !== reqCid) return null;
+        const entry = { token: res.sessionToken, cid: reqCid, reservedAt: Date.now() };
+        state.pendingHomeSessionTicket = entry;
+        return entry;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (pendingHomeTicketInflight === req) {
+          pendingHomeTicketInflight = null;
+          pendingHomeTicketInflightCid = "";
+        }
+      });
+    pendingHomeTicketInflight = req;
+    pendingHomeTicketInflightCid = reqCid;
+    return req;
+  }
+
+  async function bindPendingHomeSessionTicket(token, pathname = location.pathname || "/") {
+    const norm = getNormalizedSessionPath(pathname);
+    const cleanToken = typeof token === "string" ? token.trim() : "";
+    const dash = state.dashboard;
+    if (!norm || !cleanToken || typeof transport.getSessionTicket !== "function") return null;
+    const cid = getActiveSessionConnectionId(dash);
+    const clearPlaceholder = () => {
+      if (state.sessionTickets[norm]?.token === cleanToken) delete state.sessionTickets[norm];
+      if (state.sessionTicketInjected[norm] === cleanToken) delete state.sessionTicketInjected[norm];
+    };
+    if (!cid) {
+      clearPlaceholder();
+      return null;
+    }
+    if (state.pendingBindInflight[norm]) return state.pendingBindInflight[norm];
+    const req = Promise.resolve(transport.getSessionTicket(cid, norm, false, { bindToken: cleanToken }))
+      .then((res) => {
+        if (ctx.isDestroyed?.()) return null;
+        if (!res?.sessionToken) {
+          clearPlaceholder();
+          return null;
+        }
+        const entry = makeSessionEntry(res, cid);
+        state.sessionTickets[norm] = entry;
+        state.sessionTicketInjected[norm] = entry.token;
+        if (state.dashboard) {
+          state.dashboard.chatSession = {
+            cid,
+            path: norm,
+            sessionToken: entry.token,
+            mode: entry.mode,
+            revision: entry.revision,
+          };
+        }
+        ctx.renderTop?.();
+        ctx.renderBottom?.();
+        ctx.refreshAll?.(false, true);
+        return entry;
+      })
+      .catch(() => {
+        clearPlaceholder();
+        return null;
+      })
+      .finally(() => {
+        if (state.pendingBindInflight[norm] === req) delete state.pendingBindInflight[norm];
+      });
+    state.pendingBindInflight[norm] = req;
+    return req;
+  }
+
   const TAG_PREFIXES = [PROJECT_TAG_PREFIX, SESSION_TAG_PREFIX];
   const hasProjectOrSessionTag = (target) => adapter.hasTag(target, TAG_PREFIXES);
 
@@ -295,8 +394,22 @@ export function createChatBindingController(ctx) {
         (projects.find((p) => p.isDefault) ?? projects[0])?.id || ""
       : "";
     if (isHome) {
-      if (!targetProjectId || hasProjectOrSessionTag(editor)) return { needed: false };
-      return { needed: true, isHome: true, norm: "", targetProjectId, isSwitch: false, sessionTicket: "", needProject: true, needTicket: false, tagLine: buildTagLine(targetProjectId) };
+      const curCid = getActiveSessionConnectionId(state.dashboard);
+      const pending = state.pendingHomeSessionTicket;
+      const pendingTicket = isFreshPendingHomeTicket(pending, curCid) ? pending.token : "";
+      if (pending && !pendingTicket) state.pendingHomeSessionTicket = null;
+      if ((!targetProjectId && !pendingTicket) || hasProjectOrSessionTag(editor)) return { needed: false };
+      return {
+        needed: true,
+        isHome: true,
+        norm: "",
+        targetProjectId,
+        isSwitch: false,
+        sessionTicket: pendingTicket,
+        needProject: Boolean(targetProjectId),
+        needTicket: Boolean(pendingTicket),
+        tagLine: buildTagLine(targetProjectId, { sessionTicket: pendingTicket }),
+      };
     }
     const norm = normalizeDeactivatedChatPath(curPathNow);
     if (!norm) return { needed: false };
@@ -325,8 +438,15 @@ export function createChatBindingController(ctx) {
 
   function commitTagPlan(plan) {
     if (plan.isHome) {
-      state.pendingHomeProjectId = plan.targetProjectId;
-      state.pendingHomeProjectTransferAt = Date.now();
+      if (plan.targetProjectId) {
+        state.pendingHomeProjectId = plan.targetProjectId;
+        state.pendingHomeProjectTransferAt = Date.now();
+      }
+      if (plan.needTicket && plan.sessionTicket) {
+        state.pendingHomeSessionToken = plan.sessionTicket;
+        state.pendingHomeSessionTransferAt = Date.now();
+        state.pendingHomeSessionTicket = null;
+      }
       return;
     }
     if (plan.targetProjectId && state.chatProjects[plan.norm] !== plan.targetProjectId) {
@@ -374,9 +494,11 @@ export function createChatBindingController(ctx) {
       return false;
     }
     if (plan.isHome) {
-      state.pendingHomeProjectId = plan.targetProjectId;
-      state.pendingHomeProjectTransferAt = Date.now();
-      return appendProjectTagToEditor(editor, plan.targetProjectId);
+      if (appendProjectTagToEditor(editor, plan.needProject ? plan.targetProjectId : "", { sessionTicket: plan.sessionTicket })) {
+        commitTagPlan(plan);
+        return true;
+      }
+      return false;
     }
     if (plan.targetProjectId && state.chatProjects[plan.norm] !== plan.targetProjectId) {
       commitTagPlan({ ...plan, needProject: false, needTicket: false });
@@ -408,7 +530,7 @@ export function createChatBindingController(ctx) {
   function hasBridgeHistoryInDom(targetDoc = doc, connectorName = "") {
     if (!targetDoc || typeof targetDoc.querySelectorAll !== "function") return false;
     const normConn = normalizeConnectorName(connectorName).toLowerCase();
-    for (const node of targetDoc.querySelectorAll('user-query, user-query-content, .user-query-container, .query-text, [data-message-author-role="user"]')) {
+    for (const node of queryUserTurns(targetDoc)) {
       if (!node || node.isConnected === false) continue;
       if (String(node.textContent || "").includes(PROJECT_TAG_PREFIX)) return true;
       if (normConn.length >= 2 && typeof node.querySelectorAll === "function") {
@@ -424,7 +546,7 @@ export function createChatBindingController(ctx) {
       const lbl = normalizeConnectorName(conn?.label || "").toLowerCase();
       if (lbl.length >= 3 && !keywords.includes(lbl)) keywords.push(lbl);
     }
-    for (const resp of targetDoc.querySelectorAll('model-response, message-content, .model-response-text, [data-message-author-role="model"], [data-message-author-role="assistant"]')) {
+    for (const resp of targetDoc.querySelectorAll(MODEL_REPLY_SELECTOR)) {
       if (!resp || resp.isConnected === false || typeof resp.querySelectorAll !== "function") continue;
       for (const elNode of resp.querySelectorAll('remy-tool-call, remy-confirmation-card, remy-confirmation-card-v2, [class*="tool-call"], [class*="extension-call"]')) {
         if (!elNode || elNode.isConnected === false) continue;
@@ -547,6 +669,8 @@ export function createChatBindingController(ctx) {
     getSessionTicketForPath,
     getSessionModeForPath,
     ensureSessionTicketForCurrentPath,
+    ensurePendingHomeTicket,
+    bindPendingHomeSessionTicket,
     isChatPathDeactivated,
     markChatPathDeactivated,
     unmarkChatPathDeactivated,

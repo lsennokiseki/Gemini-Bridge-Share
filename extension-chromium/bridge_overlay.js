@@ -142,6 +142,10 @@ export function mountGeminiBridgeOverlay({
     chatProjectInjected: {},
     sessionTickets: {},
     sessionTicketInjected: {},
+    pendingHomeSessionTicket: null,
+    pendingHomeSessionToken: "",
+    pendingHomeSessionTransferAt: 0,
+    pendingBindInflight: {},
     settingSessionMode: false,
     noteDraftText: "",
     noteDraftMode: "note",
@@ -605,7 +609,11 @@ export function mountGeminiBridgeOverlay({
     automationGuard,
     composerLock,
     editorAdapter,
-    onFeatureRouteChange: (prevPath, curPath) => featureRegistry.emit("onRouteChange", { prevPath, curPath }),
+    onFeatureRouteChange: (prevPath, curPath, opts = {}) => {
+      const homeRedirect = Boolean(opts?.homeRedirect);
+      mcpActivity.onRouteChange?.({ prevPath, curPath, homeRedirect });
+      featureRegistry.emit("onRouteChange", { prevPath, curPath, homeRedirect });
+    },
   });
   ctx.activationFsm = activationFsm;
   const layoutShuttle = createLayoutShuttleController(ctx);
@@ -662,19 +670,31 @@ export function mountGeminiBridgeOverlay({
       if (destroyed) return;
       state.dashboard = dash;
       if (dash?.chatSession?.path && dash.chatSession.sessionToken) {
-        state.sessionTickets[dash.chatSession.path] = {
-          token: dash.chatSession.sessionToken,
-          mode: dash.chatSession.mode || "inherit",
-          revision: dash.chatSession.revision || 1,
-          cid: dash.chatSession.cid || "",
-        };
+        if (!state.pendingBindInflight?.[dash.chatSession.path]) {
+          state.sessionTickets[dash.chatSession.path] = {
+            token: dash.chatSession.sessionToken,
+            mode: dash.chatSession.mode || "inherit",
+            revision: dash.chatSession.revision || 1,
+            cid: dash.chatSession.cid || "",
+          };
+        }
       } else if (
         curSessionPath &&
         dash?.capabilities?.sessionTickets &&
         !dash?.chatSession &&
+        !state.pendingBindInflight?.[curSessionPath] &&
         (connectorActions.isConnectorActiveNow() || chatBinding.hasBridgeEvidenceForChat?.(curSessionPath, document))
       ) {
         chatBinding.ensureSessionTicketForCurrentPath?.({ pathname: curSessionPath });
+      } else if (
+        !curSessionPath &&
+        isHomeUrlPath(location.pathname || "/") &&
+        dash?.capabilities?.pendingSessionTickets &&
+        !dash?.paused &&
+        !state.userDeactivatedHome &&
+        !(state.pendingHomeSessionToken && state.pendingHomeSessionTransferAt > 0 && Date.now() - state.pendingHomeSessionTransferAt < 10 * 60 * 1000)
+      ) {
+        chatBinding.ensurePendingHomeTicket?.();
       }
       state.transportError = null;
       state.consecutiveTransportErrors = 0;

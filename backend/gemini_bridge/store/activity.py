@@ -187,6 +187,7 @@ class ActivityMixin:
                     if last is not None
                     else None
                 ),
+                "recentToolCalls": self.list_recent_tool_metrics(db, instance, limit=80),
                 "connections": [
                     dict(r)
                     for r in db.execute(

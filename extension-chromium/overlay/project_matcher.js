@@ -1,8 +1,7 @@
+import { queryUserTurns } from "./dom_helpers.js";
 import { normalizeConnectorName } from "./mention_menu.js";
 
 const PROJECT_TAG_PREFIX = "[Gemini Bridge 项目:";
-const USER_TURN_SELECTOR =
-  'user-query, user-query-content, .user-query-container, .query-text, [data-message-author-role="user"]';
 
 function normalizeMatchPath(rawPath) {
   return String(rawPath || "")
@@ -47,7 +46,7 @@ function collectProjectTokens(p, getDisplayName = null) {
 
 export function detectBoundProjectFromDom(targetDoc, validIds = null) {
   if (!targetDoc || typeof targetDoc.querySelectorAll !== "function") return "";
-  const userTurns = targetDoc.querySelectorAll(USER_TURN_SELECTOR);
+  const userTurns = queryUserTurns(targetDoc);
   let latestPid = "";
   const tagRe = /\[Gemini Bridge 项目:\s*([^\]|\s]+)/g;
   for (const node of userTurns) {
@@ -68,7 +67,7 @@ export function detectBoundProjectFromDom(targetDoc, validIds = null) {
 
 export function detectInjectedTicketFromDom(targetDoc) {
   if (!targetDoc || typeof targetDoc.querySelectorAll !== "function") return "";
-  const userTurns = targetDoc.querySelectorAll(USER_TURN_SELECTOR);
+  const userTurns = queryUserTurns(targetDoc);
   let latestTicket = "";
   const ticketRe = /会话:\s*(GB-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4})/gi;
   for (const node of userTurns) {

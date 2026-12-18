@@ -3,14 +3,17 @@ import { isHomeUrlPath } from "../dom_helpers.js";
 import { findModelMenuButton, readCurrentModelFromButton, readCurrentThinkingFromButton } from "../model_lock.js";
 
 const CJK_CHAR_RE = /[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af\uff00-\uffef]/g;
-const EXCLUDED_SELECTOR = "[data-gemini-bridge-host], .gb-path-reveal-btn, [data-gb-path-reveal], [data-gb-file-cards], [data-gb-path-toast]";
+const EXCLUDED_SELECTOR = '[data-gemini-bridge-host], .gb-path-reveal-btn, [data-gb-path-reveal], [data-gb-file-cards], [data-gb-path-toast], remy-tool-call, remy-confirmation-card, remy-confirmation-card-v2, [class*="tool-call"], [class*="extension-call"], model-thoughts, [data-test-id*="thought"], [data-test-id="spark-thinking-steps-header"]';
 const FILE_CHIP_SELECTOR = '[data-test-id*="file"], .file-preview, .attachment-chip';
 const CACHE_MAX_ENTRIES = 80;
 const CACHE_TTL_MS = 14 * 86400_000;
 const TURN_RETENTION_MS = 7 * 86400_000;
 const TURN_MAX_ENTRIES = 2000;
 const RATE_MARK_MAX_ENTRIES = 30;
-const FALLBACK_CALL_IDS_CAP = 200;
+const FALLBACK_CALL_IDS_CAP = 400;
+const FALLBACK_CALL_MAX_AGE_MS = 180_000;
+const SEND_WINDOW_MS = 10 * 60_000;
+const HIDDEN_SEND_WINDOW_MS = 3 * 60_000;
 const IMAGE_TOKENS = 258;
 const FILE_CHIP_TOKENS = 500;
 const SEND_DEBOUNCE_MS = 1500;
@@ -31,7 +34,7 @@ export function formatCompactTokens(tokens) {
 
 export function classifyContextLevel(totalTokens) {
   const total = Number(totalTokens) || 0;
-  return total >= 80_000 ? "heavy" : total >= 30_000 ? "medium" : "light";
+  return total >= 150_000 ? "heavy" : total >= 60_000 ? "medium" : "light";
 }
 
 export function normalizeChatPathForHash(pathname) {
@@ -55,15 +58,20 @@ function isExcludedNode(node) {
   if (typeof node.matches === "function") {
     try { if (node.matches(EXCLUDED_SELECTOR)) return true; } catch {}
   }
+  const tag = String(node.tagName || "").toLowerCase();
+  if (tag.startsWith("remy-") || tag === "model-thoughts") return true;
+  const testId = String(node.getAttribute?.("data-test-id") || "");
   if (
     node.hasAttribute?.("data-gemini-bridge-host") ||
     node.hasAttribute?.("data-gb-path-reveal") ||
     node.hasAttribute?.("data-gb-file-cards") ||
     node.hasAttribute?.("data-gb-path-toast") ||
-    node.classList?.contains?.("gb-path-reveal-btn")
+    node.classList?.contains?.("gb-path-reveal-btn") ||
+    testId.includes("thought") ||
+    testId === "spark-thinking-steps-header"
   ) return true;
   const cls = typeof node.className === "string" ? node.className : "";
-  return cls ? cls.split(/\s+/).includes("gb-path-reveal-btn") : false;
+  return cls ? cls.includes("tool-call") || cls.includes("extension-call") || cls.split(/\s+/).includes("gb-path-reveal-btn") : false;
 }
 
 function isInsideHost(node) {
@@ -108,13 +116,15 @@ function collectCleanText(root, parts) {
 }
 
 export function scanConversationDom(doc) {
-  const empty = { userChars: 0, userTokens: 0, modelChars: 0, modelTokens: 0, userTurns: 0, modelTurns: 0, imageCount: 0, fileCount: 0, attachmentTokens: 0 };
+  const empty = { userChars: 0, userTokens: 0, modelChars: 0, modelTokens: 0, userTurns: 0, modelTurns: 0, imageCount: 0, fileCount: 0, attachmentTokens: 0, selectorTier: 0 };
   if (!doc || typeof doc.querySelectorAll !== "function") return empty;
-  let userNodes = filterRootNodes(doc.querySelectorAll("user-query"));
-  let modelNodes = filterRootNodes(doc.querySelectorAll("model-response"));
-  if (userNodes.length === 0 && modelNodes.length === 0) {
+  let userNodes = filterRootNodes(doc.querySelectorAll('user-query, [data-test-id="user-query"]'));
+  let modelNodes = filterRootNodes(doc.querySelectorAll('model-response, [data-test-id="model-response"]'));
+  let selectorTier = userNodes.length > 0 || modelNodes.length > 0 ? 1 : 0;
+  if (selectorTier === 0) {
     userNodes = filterRootNodes(doc.querySelectorAll('[data-message-author-role="user"]'));
     modelNodes = filterRootNodes(doc.querySelectorAll('[data-message-author-role="model"]'));
+    if (userNodes.length > 0 || modelNodes.length > 0) selectorTier = 2;
   }
   const userParts = [];
   const modelParts = [];
@@ -141,6 +151,7 @@ export function scanConversationDom(doc) {
     imageCount,
     fileCount,
     attachmentTokens: imageCount * IMAGE_TOKENS + fileCount * FILE_CHIP_TOKENS,
+    selectorTier,
   };
 }
 
@@ -201,6 +212,9 @@ export function createContextMeterFeature(app) {
   let lastSessionMcpSig = "";
   let fallbackSeeded = false;
   const seenFallbackCallIds = new Set();
+  let routeEnteredAt = Date.now();
+  let lastSendAt = 0;
+  let lastSelectorTier = 0;
   let awaitingInitialDomPath = "";
   let lastDomScanAt = 0;
   let lastSendRecordAt = 0;
@@ -251,12 +265,14 @@ export function createContextMeterFeature(app) {
       const had = estimate !== null;
       estimate = null;
       awaitingInitialDomPath = "";
+      lastSelectorTier = 0;
       if (had) app.onRenderBottomRequest?.();
       return null;
     }
     const nowMs = Date.now();
     lastDomScanAt = nowMs;
     const scanned = scanConversationDom(app.doc);
+    lastSelectorTier = Number(scanned.selectorTier) || 0;
     if (scanned.userTurns + scanned.modelTurns > 0 && awaitingInitialDomPath === path) awaitingInitialDomPath = "";
     const prevEntry = cacheMap[pathHash] || null;
     const prevTurns = prevEntry ? (Number(prevEntry.domUserTurns) || 0) + (Number(prevEntry.domModelTurns) || 0) : 0;
@@ -346,17 +362,19 @@ export function createContextMeterFeature(app) {
     if (!estimate) {
       sec.append(el("div", { class: "gb-ctx-note", text: "当前会话暂无可估算内容" }));
     } else {
+      const domMissingWithMcp = estimate.userTokens === 0 && estimate.modelTokens === 0 && estimate.mcpCalls > 0;
       const cells = [
-        ["用户", formatCompactTokens(estimate.userTokens)],
-        ["回复", formatCompactTokens(estimate.modelTokens)],
+        ["用户", domMissingWithMcp ? "—" : formatCompactTokens(estimate.userTokens)],
+        ["回复", domMissingWithMcp ? "—" : formatCompactTokens(estimate.modelTokens)],
         [`MCP (${estimate.mcpCalls}次)`, formatCompactTokens(estimate.mcpTokens)],
         ["附件", formatCompactTokens(estimate.attachmentTokens)],
       ];
       sec.append(el("div", { class: "gb-ctx-grid" }, cells.map(([k, v]) => el("div", { class: "gb-ctx-cell" }, [el("span", { text: k }), el("strong", { text: v })]))));
+      if (domMissingWithMcp) sec.append(el("div", { class: "gb-ctx-note", text: "暂未扫到页面对话正文，当前仅统计 MCP 工具开销" }));
       if (estimate.attachmentCount > 0) sec.append(el("div", { class: "gb-ctx-note", text: `含 ${estimate.attachmentCount} 个附件（按基础占位估算）` }));
       if (estimate.isHighWater) sec.append(el("div", { class: "gb-ctx-note", text: "含已折叠历史轮次缓存" }));
-      if (estimate.level === "medium") sec.append(el("div", { class: "gb-ctx-alert", "data-tone": "warn", text: "上下文偏长，注意响应变慢或细节遗忘" }));
-      else if (estimate.level === "heavy") sec.append(el("div", { class: "gb-ctx-alert", "data-tone": "danger", text: "上下文已较重，建议让模型做阶段交接并开新会话" }));
+      if (estimate.level === "medium") sec.append(el("div", { class: "gb-ctx-alert", "data-tone": "warn", text: "上下文偏长（软参考，非平台硬上限），响应可能变慢，可按需整理要点" }));
+      else if (estimate.level === "heavy") sec.append(el("div", { class: "gb-ctx-alert", "data-tone": "danger", text: "上下文已较重（软参考，非平台硬上限），易出现细节遗忘，建议做阶段交接并开新会话" }));
     }
     sec.append(el("div", { class: "gb-ctx-note", text: "估算值，不含系统提示、Skills、工具 Schema 与隐藏思考过程，实际占用通常更高。" }));
     return sec;
@@ -403,8 +421,11 @@ export function createContextMeterFeature(app) {
 
   return {
     id: "context_meter",
-    onRouteChange({ curPath } = {}) {
+    onRouteChange({ curPath, homeRedirect } = {}) {
       const nextPath = curPath || currentRoute();
+      routeEnteredAt = Date.now();
+      if (!homeRedirect) lastSendAt = 0;
+      lastSelectorTier = 0;
       sessionMcpUsage = null;
       lastSessionMcpSig = "";
       if (isHomeUrlPath(nextPath) || !hashChatPath(nextPath)) {
@@ -438,34 +459,54 @@ export function createContextMeterFeature(app) {
         sessionMcpUsage = sm;
         if (!isCurrentHome()) scheduleRecalc("session_mcp", 300);
       }
-      const lt = dashboard?.lastToolCall;
-      if (!fallbackSeeded) {
-        fallbackSeeded = true;
-        if (lt?.id) addBoundedId(seenFallbackCallIds, lt.id);
-        return;
-      }
-      if (!lt?.id || seenFallbackCallIds.has(lt.id)) return;
-      addBoundedId(seenFallbackCallIds, lt.id);
-      if (lt.hasSession !== false || !Number.isFinite(lt.estTokens) || lt.estTokens <= 0) return;
-      const createdMs = Date.parse(lt.createdAt || "");
-      const ageMs = Number.isFinite(createdMs) ? Date.now() - createdMs : Infinity;
+      const rawCalls = Array.isArray(dashboard?.recentToolCalls)
+        ? dashboard.recentToolCalls
+        : (dashboard?.lastToolCall ? [dashboard.lastToolCall] : []);
+      if (rawCalls.length === 0) return;
+      const nowMs = Date.now();
+      const isFirstSeed = !fallbackSeeded;
+      fallbackSeeded = true;
+      const watermarkMs = Math.min(routeEnteredAt, lastSendAt || routeEnteredAt) - 5000;
       const pathHash = hashChatPath(currentRoute());
+      const onValidChat = !isCurrentHome() && Boolean(pathHash);
+      const curProject = app.getStateSnapshot?.()?.selectedProjectId || "";
       const act = app.getActivityWindowState?.() || {};
-      if (ageMs < -60_000 || ageMs >= 60_000 || isCurrentHome() || !pathHash || (!act.generating && !act.residual)) return;
-      const prev = cacheMap[pathHash] || { pathHash, updatedAt: Date.now() };
-      cacheMap[pathHash] = {
-        ...prev,
-        pathHash,
-        fallbackMcpChars: (Number(prev.fallbackMcpChars) || 0) + (Number(lt.requestChars) || 0) + (Number(lt.responseChars) || 0),
-        fallbackMcpTokens: (Number(prev.fallbackMcpTokens) || 0) + Number(lt.estTokens),
-        fallbackMcpCalls: (Number(prev.fallbackMcpCalls) || 0) + 1,
-        updatedAt: Date.now(),
-      };
-      persistCache();
-      scheduleRecalc("mcp_fallback", 400);
+      const isHidden = app.doc?.visibilityState === "hidden";
+      const sendAgeMs = lastSendAt > 0 ? nowMs - lastSendAt : Infinity;
+      const recentSendWindow = lastSendAt > 0 && sendAgeMs <= SEND_WINDOW_MS && (!isHidden || sendAgeMs <= HIDDEN_SEND_WINDOW_MS);
+      const matchingActiveCall = !isHidden && Array.isArray(dashboard?.activeCalls) && dashboard.activeCalls.some((c) => c && (!c.projectId || !curProject || c.projectId === curProject));
+      const ownerActive = Boolean(act.generating || act.residual || recentSendWindow || matchingActiveCall);
+      let added = false;
+      const prev = onValidChat ? { ...(cacheMap[pathHash] || { pathHash, updatedAt: nowMs }) } : null;
+      for (const c of rawCalls) {
+        if (!c?.id || seenFallbackCallIds.has(c.id)) continue;
+        const createdMs = Date.parse(c.createdAt || "");
+        if (isFirstSeed && (!Number.isFinite(createdMs) || createdMs < watermarkMs)) {
+          addBoundedId(seenFallbackCallIds, c.id);
+          continue;
+        }
+        if (!onValidChat) continue;
+        addBoundedId(seenFallbackCallIds, c.id);
+        const ageMs = Number.isFinite(createdMs) ? nowMs - createdMs : Infinity;
+        if (c.hasSession !== false || !Number.isFinite(c.estTokens) || c.estTokens <= 0) continue;
+        if (ageMs < -60_000 || ageMs >= FALLBACK_CALL_MAX_AGE_MS) continue;
+        if (c.projectId && curProject && c.projectId !== curProject) continue;
+        if (!ownerActive) continue;
+        prev.fallbackMcpChars = (Number(prev.fallbackMcpChars) || 0) + (Number(c.requestChars) || 0) + (Number(c.responseChars) || 0);
+        prev.fallbackMcpTokens = (Number(prev.fallbackMcpTokens) || 0) + Number(c.estTokens);
+        prev.fallbackMcpCalls = (Number(prev.fallbackMcpCalls) || 0) + 1;
+        prev.updatedAt = nowMs;
+        added = true;
+      }
+      if (added) {
+        cacheMap[pathHash] = prev;
+        persistCache();
+        scheduleRecalc("mcp_fallback", 400);
+      }
     },
     onUserSend() {
       const nowMs = Date.now();
+      lastSendAt = nowMs;
       if (nowMs - lastSendRecordAt < SEND_DEBOUNCE_MS) return;
       lastSendRecordAt = nowMs;
       const snap = app.getStateSnapshot?.() || {};
@@ -519,6 +560,7 @@ export function createContextMeterFeature(app) {
         attachmentTokens: estimate?.attachmentTokens || 0,
         isHighWater: Boolean(estimate?.isHighWater),
         hasSessionMcp: Boolean(estimate?.hasSessionMcp),
+        selectorTier: lastSelectorTier,
         turnCount24h: agg.last24hTotal,
         turnCountToday: agg.todayTotal,
       };

@@ -475,7 +475,27 @@ export function createActivationFsm(deps) {
       if (isHomeUrlPath(curPath)) {
         state.pendingHomeProjectId = "";
         state.pendingHomeProjectTransferAt = 0;
+        state.pendingHomeSessionToken = "";
+        state.pendingHomeSessionTransferAt = 0;
       }
+    }
+
+    const pendingHomeToken = state.pendingHomeSessionToken;
+    if (isFreshFromHome && pendingHomeToken && state.pendingHomeSessionTransferAt > 0 && nowTs - state.pendingHomeSessionTransferAt < 10 * 60 * 1000) {
+      const normNew = chat?.getNormalizedSessionPath?.(curPath) || chat?.normalizeDeactivatedChatPath?.(curPath);
+      state.pendingHomeSessionToken = "";
+      state.pendingHomeSessionTransferAt = 0;
+      if (normNew) {
+        const activeCid = chat?.getActiveSessionConnectionId?.(state.dashboard) || state.selectedConnectionId || "";
+        if (!state.sessionTickets || typeof state.sessionTickets !== "object") state.sessionTickets = {};
+        if (!state.sessionTicketInjected || typeof state.sessionTicketInjected !== "object") state.sessionTicketInjected = {};
+        state.sessionTickets[normNew] = { token: pendingHomeToken, mode: "inherit", revision: 1, cid: activeCid };
+        state.sessionTicketInjected[normNew] = pendingHomeToken;
+        chat?.bindPendingHomeSessionTicket?.(pendingHomeToken, curPath);
+      }
+    } else if (!isHomeUrlPath(curPath) && pendingHomeToken) {
+      state.pendingHomeSessionToken = "";
+      state.pendingHomeSessionTransferAt = 0;
     }
 
     if (isFreshFromHome && state.pendingHomeProjectId && state.pendingHomeProjectTransferAt > 0 && nowTs - state.pendingHomeProjectTransferAt < 10 * 60 * 1000) {
@@ -510,7 +530,7 @@ export function createActivationFsm(deps) {
       inheritedDeact,
       inheritedProj,
     });
-    deps.onFeatureRouteChange?.(prevPath, curPath);
+    deps.onFeatureRouteChange?.(prevPath, curPath, { homeRedirect });
   }
 
   function onDomTick(curPath = currentPath(), cachedFound = null, options = null) {

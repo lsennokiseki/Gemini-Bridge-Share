@@ -6,7 +6,7 @@ import time
 
 from ..note_routing import stamp
 
-_RECENT_TOOL_METRICS_LIMIT = 50
+_RECENT_TOOL_METRICS_LIMIT = 200
 
 
 class MetricsMixin:
@@ -95,3 +95,32 @@ class MetricsMixin:
                 "estTokens": int(row["est_tokens"]),
                 "updatedAt": stamp(row["updated"]),
             }
+
+    @staticmethod
+    def list_recent_tool_metrics(db, instance: str, limit: int = 80) -> list[dict]:
+        """Return recent tool-call metrics in ascending finish order using caller db."""
+        safe_limit = max(1, min(int(limit), _RECENT_TOOL_METRICS_LIMIT))
+        rows = db.execute(
+            """
+            SELECT id, project, action, request_chars, response_chars,
+                   est_tokens, session_token, finished
+            FROM tool_call_metrics
+            WHERE instance = ?
+            ORDER BY finished DESC, rowid DESC
+            LIMIT ?
+            """,
+            (instance, safe_limit),
+        ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "projectId": row["project"],
+                "action": row["action"],
+                "requestChars": int(row["request_chars"]),
+                "responseChars": int(row["response_chars"]),
+                "estTokens": int(row["est_tokens"]),
+                "hasSession": bool(row["session_token"]),
+                "createdAt": stamp(row["finished"]),
+            }
+            for row in reversed(rows)
+        ]

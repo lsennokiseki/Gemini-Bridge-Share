@@ -90,7 +90,8 @@ def tree_stamp(folder):
             p = Path(base) / name
             s = p.lstat()
             h.update(os.fsencode(p))
-            h.update(str((s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns, s.st_ctime_ns)).encode())
+            stamp = (s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns) if os.name == "nt" else (s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+            h.update(str(stamp).encode())
     return h.hexdigest()
 
 
@@ -149,6 +150,21 @@ def scoped_git(a, checkout, projects):
             and ".." not in value
         )
 
+    def rev_range(value):
+        if ".." not in value:
+            return False
+        sep = "..." if "..." in value else ".."
+        parts = value.split(sep)
+        return len(parts) == 2 and all(ref(p) for p in parts)
+
+    def explicit_rel_path(value):
+        if not value or value.startswith(("-", ":")) or any(c in value for c in "*?["):
+            return False
+        p = Path(value)
+        if p.is_absolute():
+            return False
+        return ".." not in p.parts and not any(part.casefold() == ".git" for part in p.parts)
+
     if "action" in a:
         action = a["action"]
         allowed = {
@@ -173,7 +189,7 @@ def scoped_git(a, checkout, projects):
         }
         if flags and (
             action in {"branches", "remotes", "tags", "stash_list"}
-            or not all(x in allowed or re.fullmatch(r"-[1-9][0-9]{0,2}", x) or ref(x) for x in flags)
+            or not all(x in allowed or re.fullmatch(r"-[1-9][0-9]{0,2}", x) or ref(x) or rev_range(x) for x in flags)
         ):
             raise PermissionError("Unsupported scoped Git inspection arguments.")
         return ("read",), paths
@@ -183,7 +199,13 @@ def scoped_git(a, checkout, projects):
         # A remote name is owner configuration. Never interpret a caller-supplied URL or path as a remote.
         remotes = os.fsdecode(git(checkout, "remote")).splitlines()
         delete = sub == "push" and "--delete" in args
-        parts = [x for x in args if x != "--delete"] if delete else args
+        upstream = sub == "push" and ("-u" in args or "--set-upstream" in args)
+        if delete and upstream:
+            raise PermissionError("Cannot combine --delete with --set-upstream.")
+        drop = {"--delete"} if delete else ({"-u", "--set-upstream"} if upstream else set())
+        parts = [x for x in args if x not in drop] if drop else args
+        if upstream and (len(parts) != 2 or not ref(parts[1])):
+            raise PermissionError("Select a configured remote and a single branch.")
         if parts and (parts[0] not in remotes or not re.fullmatch(r"[A-Za-z0-9_][\w.-]*", parts[0])):
             raise PermissionError("Select a remote already configured in this checkout.")
         if len(parts) > 2 or (len(parts) == 2 and not ref(parts[1])) or (delete and len(parts) != 2):
@@ -195,12 +217,20 @@ def scoped_git(a, checkout, projects):
         return ("write",), paths
     if sub in ("add", "rm", "restore") and not flags and names:
         return (("delete",) if sub == "rm" else ("write",)), paths
+    if sub in ("add", "restore") and not names and flags and all(explicit_rel_path(x) for x in flags):
+        return ("write",), [checkout, *(projects.path(checkout, x) for x in flags)]
     if sub == "init" and not args:
         return ("write",), paths
     if sub in ("tag", "branch") and len(args) in (1, 2) and all(ref(x) for x in args):
         return ("write",), paths
     if sub in ("tag", "branch") and len(args) == 2 and args[0] in ("-d", "-D") and ref(args[1]):
         return ("delete",), paths
+    if (
+        ((sub == "checkout" and args and args[0] == "-b") or (sub == "switch" and args and args[0] == "--create"))
+        and len(args) in (2, 3)
+        and all(ref(x) for x in args[1:])
+    ):
+        return ("write", "delete"), paths
     if (
         sub in ("checkout", "switch", "merge", "rebase", "cherry-pick", "reset")
         and len(args) == 1

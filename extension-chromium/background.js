@@ -260,9 +260,15 @@ async function handleOperation(message, sender) {
   switch (op) {
     case "dashboard.get":
       return getDashboardCoalesced(message.chatPath ?? null);
-    case "session.ticket":
-      if (!message.lookupOnly) invalidateDashboardCache();
-      return getSessionTicket(message.cid, message.path, Boolean(message.lookupOnly));
+    case "session.ticket": {
+      const extra = message.pending === true
+        ? { pending: true }
+        : typeof message.bindToken === "string" && message.bindToken.trim()
+          ? { bindToken: message.bindToken.trim() }
+          : null;
+      if (extra?.bindToken || (!message.lookupOnly && !extra?.pending)) invalidateDashboardCache();
+      return getSessionTicket(message.cid, message.path, Boolean(message.lookupOnly), extra);
+    }
     case "session.mode":
       invalidateDashboardCache();
       return setSessionMode(message.cid, message.path, message.mode);
