@@ -1,5 +1,6 @@
 import { findComposerPill, isHomeUrlPath, redactGeminiPath } from "./dom_helpers.js";
-import { findComposerEditor, normalizeConnectorName } from "./connector.js";
+import { normalizeConnectorName } from "./mention_menu.js";
+import { detectEditorEngine, findComposerEditor } from "./editor_adapter.js";
 
 function shortText(val, maxLen = 60) {
   const s = String(val ?? "").replace(/[\u200b-\u200d\ufeff\s]+/g, " ").trim();
@@ -323,6 +324,7 @@ export function collectGeminiDomSnapshot({
       pillTag: foundPill?.pill?.tagName?.toLowerCase() || "",
       pillCls: shortText(typeof foundPill?.pill?.className === "string" ? foundPill.pill.className : "", 90),
       pillRect: summarizeRect(foundPill?.pill),
+      detectedEngine: editorNode ? detectEditorEngine(editorNode, { pillEl: foundPill?.pill || null }) : null,
       editors,
       editorStructure: describeEditorStructure(editorNode, effectiveConnectorName),
       pillStructure: describePillStructure(foundPill?.pill, editorNode, effectiveConnectorName),
@@ -351,6 +353,7 @@ export function collectGeminiDomSnapshot({
       activeApprovalsCount: Number.isFinite(Number(runtimeState?.activeApprovalsCount))
         ? Number(runtimeState.activeApprovalsCount)
         : 0,
+      composerLock: runtimeState?.composerLock ?? null,
     },
     fsmSnapshot: fsmSnapshot ?? null,
     lastActivateDiag: lastActivateDiag ?? null,

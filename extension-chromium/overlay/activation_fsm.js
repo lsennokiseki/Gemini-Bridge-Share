@@ -31,6 +31,10 @@ const TRANSIENT_BACKOFF = Object.freeze({
   page_loading: { state: FSM_STATES.WAITING_PAGE_READY, delayMs: 250, maxDefers: 48 },
   user_typing: { state: FSM_STATES.WAITING_USER_IDLE, delayMs: 350, maxDefers: 12 },
   ui_menu_open: { state: FSM_STATES.WAITING_USER_IDLE, delayMs: 300, maxDefers: 12 },
+  locked_by_send: { state: FSM_STATES.WAITING_USER_IDLE, delayMs: 250, maxDefers: 16 },
+  locked_by_auto_mount: { state: FSM_STATES.WAITING_USER_IDLE, delayMs: 200, maxDefers: 12 },
+  locked_by_manual_mount: { state: FSM_STATES.WAITING_USER_IDLE, delayMs: 250, maxDefers: 12 },
+  locked_by_manual_deactivate: { state: FSM_STATES.WAITING_USER_IDLE, delayMs: 250, maxDefers: 12 },
   not_ready: { state: FSM_STATES.WAITING_PAGE_READY, delayMs: 350, maxDefers: 10 },
 });
 
@@ -43,6 +47,7 @@ const BLOCK_STATE_MAP = Object.freeze({
   page_loading: FSM_STATES.WAITING_PAGE_READY,
   user_typing: FSM_STATES.WAITING_USER_IDLE,
   ui_menu_open: FSM_STATES.WAITING_USER_IDLE,
+  locked_by_send: FSM_STATES.WAITING_USER_IDLE,
   already_mentioned: FSM_STATES.ACTIVE,
 });
 
@@ -70,7 +75,12 @@ export function createActivationFsm(deps) {
     isDestroyed = () => false,
     getCachedPill = () => null,
     automationGuard = null,
+    composerLock = null,
+    editorAdapter = null,
   } = deps;
+  const hasChip = (ed, name) => (editorAdapter ? editorAdapter.hasMentionChip(ed, name) : hasConnectorMentionInEditor(ed, name));
+  const isEdEmpty = (ed) => (editorAdapter ? editorAdapter.isEmpty(ed) : isEditorEmptyForAutoActivate(ed));
+  const findEd = (pill) => (editorAdapter ? editorAdapter.findEditor(pill) : findComposerEditor(doc, pill));
 
   let currentState = FSM_STATES.IDLE;
   let runAttempt = 0;
@@ -171,7 +181,7 @@ export function createActivationFsm(deps) {
     return true;
   }
 
-  function evaluateBlock(path, editorOrResolver, { checkReady = true } = {}) {
+  function evaluateBlock(path, editorOrResolver, { checkReady = true, allowSelfAutoMount = false } = {}) {
     if (!isAutoActivateChatPath(path)) return "not_ready";
     if (checkReady && (!state.deactivatedPathsReady || state.chatProjectsReady === false || !state.dashboard)) {
       return "not_ready";
@@ -184,28 +194,29 @@ export function createActivationFsm(deps) {
     if (isPageLoading()) return "page_loading";
     if (isUserTypingInComposer?.(800)) return "user_typing";
     if (hasOpenExternalUiMenu()) return "ui_menu_open";
+    const lockHolder = composerLock?.getHolder?.() || null;
+    if ((lockHolder && !(allowSelfAutoMount && lockHolder === "auto_mount")) || composerLock?.getSnapshot?.().cooldownActive) return lockHolder && lockHolder !== "send_pipeline" ? `locked_by_${lockHolder}` : "locked_by_send";
+    if (state.lastInjectedTagInfo) return "not_ready";
+    if (state.pendingNextTurnActivate && state.turnSendAt > 0 && Date.now() - state.turnSendAt < 350) {
+      return "not_ready";
+    }
     const ed = typeof editorOrResolver === "function" ? editorOrResolver() : editorOrResolver;
     if (!ed || !ed.isConnected) return "not_ready";
-    if (hasConnectorMentionInEditor(ed, effectiveConnectorName())) return "already_mentioned";
-    if (!isEditorEmptyForAutoActivate(ed)) return "not_empty";
+    if (hasChip(ed, effectiveConnectorName())) return "already_mentioned";
+    if (!isEdEmpty(ed)) return "not_empty";
     return "";
   }
 
   function getPreInsertAbortReason(expectedPath, ed) {
     if (isDestroyed()) return "destroyed";
     if (expectedPath !== currentPath()) return "route_changed";
-    return evaluateBlock(expectedPath, ed, { checkReady: false });
+    return evaluateBlock(expectedPath, ed, { checkReady: false, allowSelfAutoMount: true });
   }
 
   function canRetryEditorOnPath(path) {
     if (isDestroyed() || currentPath() !== path || isPathDeactivated(path) || state.dashboard?.paused) return false;
-    const edNow = findComposerEditor(doc, getCachedPill?.() || null);
-    return Boolean(
-      edNow &&
-        edNow.isConnected &&
-        !hasConnectorMentionInEditor(edNow, effectiveConnectorName()) &&
-        isEditorEmptyForAutoActivate(edNow)
-    );
+    const edNow = findEd(getCachedPill?.() || null);
+    return Boolean(edNow && edNow.isConnected && !hasChip(edNow, effectiveConnectorName()) && isEdEmpty(edNow));
   }
 
   function scheduleAttempt(delayMs) {
@@ -344,6 +355,7 @@ export function createActivationFsm(deps) {
       case "ROUTE_CHANGE":
         clearTimer();
         resetCounters();
+        composerLock?.bumpEpoch?.("route_change");
         state.autoActivateAttempted = false;
         state.pendingNextTurnActivate = false;
         state.isEditorComposing = false;
@@ -383,6 +395,8 @@ export function createActivationFsm(deps) {
       case "TURN_SENT":
         clearTimer();
         resetCounters(false);
+        composerLock?.bumpEpoch?.("turn_sent", { cooldownMs: 350 });
+        state.autoActivateAttempted = true;
         endWaterfallCycle("turn_sent");
         to = FSM_STATES.IDLE;
         reason = reason || "turn_sent";
@@ -505,7 +519,9 @@ export function createActivationFsm(deps) {
 
     if (state.pendingNextTurnActivate) {
       const elapsed = Date.now() - (state.turnSendAt || 0);
-      const editorAfterSend = elapsed > 350 ? findComposerEditor(doc, pill) : null;
+      const waitingHomeRedirect =
+        isHomeUrlPath(curPath) && state.pendingHomeSendAt > 0 && Date.now() - state.pendingHomeSendAt < 3000;
+      const editorAfterSend = elapsed > 350 && !waitingHomeRedirect ? findComposerEditor(doc, pill) : null;
       const isEmptyNoChip = (ed) =>
         Boolean(ed && ed.isConnected && !hasConnectorMentionInEditor(ed, effectiveConnectorName()) && isEditorEmptyForAutoActivate(ed));
       if (isEmptyNoChip(editorAfterSend)) {

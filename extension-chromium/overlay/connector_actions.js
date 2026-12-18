@@ -222,11 +222,8 @@ export function createConnectorActionsController(ctx) {
   function triggerDeactivateConnector() {
     const targetName = effectiveConnectorName();
     const curPath = location.pathname || "/";
-    const res = deactivateGeminiConnector({
-      doc,
-      pillEl: ctx.layout.getCachedFound()?.pill || findComposerPill(doc)?.pill || null,
-      targetName,
-    });
+    const lock = ctx.composerLock || null;
+    // 先同步落地用户取消意图，防止 auto_mount 异步清理期间紧接发送/跳转丢失取消态
     state.connectorDraftActive = false;
     state.pendingHomeActivatedAt = 0;
     if (isHomeUrlPath(curPath)) state.userDeactivatedHome = true;
@@ -235,36 +232,66 @@ export function createConnectorActionsController(ctx) {
     unmarkChatPathActivated(curPath);
     state.connectorPicker = null;
     ctx.activationFsm?.onUserDeactivated?.("button_click");
-    ctx.showToast(
-      res.removedFromEditor ? `已取消激活并移除「${targetName}」` : `已取消激活「${targetName}」`,
-      "info"
-    );
-    ctx.renderAll();
-    return res;
+    const runSyncDeact = () => {
+      const res = deactivateGeminiConnector({
+        doc,
+        pillEl: ctx.layout.getCachedFound()?.pill || findComposerPill(doc)?.pill || null,
+        targetName,
+        editorAdapter: ctx.editorAdapter || null,
+      });
+      ctx.showToast(
+        res?.removedFromEditor ? `已取消激活并移除「${targetName}」` : `已取消激活「${targetName}」`,
+        "info"
+      );
+      ctx.renderAll();
+      return res;
+    };
+    if (lock?.getHolder?.() === "auto_mount") {
+      return lock.acquireWithPreempt("manual_deactivate", { reason: "manual_deactivate" }).then((acq) => {
+        if (!acq.acquired) return { status: "aborted", reason: acq.reason };
+        try { return runSyncDeact(); } finally { acq.lease.release(); }
+      });
+    }
+    const acq = lock?.tryAcquireSync?.("manual_deactivate") || null;
+    try { return runSyncDeact(); } finally { acq?.lease?.release(); }
   }
 
   async function triggerActivateConnector(overrideName = "", options = {}) {
     if (state.activatingConnector) return { status: "busy" };
+    const silent = Boolean(options?.silent);
+    const lock = ctx.composerLock || null;
+    let lease = null;
+    if (lock) {
+      const owner = silent ? "auto_mount" : "manual_mount";
+      const acq = silent
+        ? lock.tryAcquireSync(owner)
+        : await lock.acquireWithPreempt(owner, { reason: "manual_preempt" });
+      if (!acq.acquired) return { status: "aborted", reason: acq.reason || "locked_by_send" };
+      lease = acq.lease;
+    }
     const runScope = (fn) =>
       ctx.automationGuard ? ctx.automationGuard.runAutomated("connector_mount", fn) : fn();
-    return runScope(async () => {
-      const silent = Boolean(options?.silent);
-      const expectedPath = typeof options?.expectedPath === "string" ? options.expectedPath : "";
-      const targetName = normalizeConnectorName(overrideName) || effectiveConnectorName();
-      state.activatingConnector = true;
-      state.connectorPicker = null;
-      if (!silent) ctx.activationFsm?.onManualActivate?.();
-      ctx.renderBottom();
-      ctx.renderTop();
-      try {
-        const res = await activateGeminiConnector({
-          doc,
-          pillEl: ctx.layout.getCachedFound()?.pill || findComposerPill(doc)?.pill || null,
-          targetName,
-          shouldAbortBeforeInsert: options?.shouldAbortBeforeInsert || null,
-          shouldAbort: options?.shouldAbort || null,
-          abortOnUserInput: Boolean(options?.abortOnUserInput),
-        });
+    try {
+      return await runScope(async () => {
+        const expectedPath = typeof options?.expectedPath === "string" ? options.expectedPath : "";
+        const targetName = normalizeConnectorName(overrideName) || effectiveConnectorName();
+        state.activatingConnector = true;
+        state.connectorPicker = null;
+        if (!silent) ctx.activationFsm?.onManualActivate?.();
+        ctx.renderBottom();
+        ctx.renderTop();
+        try {
+          const res = await activateGeminiConnector({
+            doc,
+            pillEl: ctx.layout.getCachedFound()?.pill || findComposerPill(doc)?.pill || null,
+            targetName,
+            shouldAbortBeforeInsert: options?.shouldAbortBeforeInsert || null,
+            shouldAbort: options?.shouldAbort || null,
+            abortOnUserInput: Boolean(options?.abortOnUserInput),
+            editorAdapter: ctx.editorAdapter || null,
+            signal: lease?.signal || null,
+            onInsertInfo: (info) => { state.activeAutoMountInsertInfo = info; },
+          });
         if (ctx.isDestroyed()) return res;
         state.lastActivateDiag = {
           ts: new Date().toISOString(),
@@ -339,13 +366,17 @@ export function createConnectorActionsController(ctx) {
       } catch (err) {
         if (!ctx.isDestroyed() && !silent) ctx.showToast(err?.message || "激活工具失败", "error");
         return { status: "error", message: err?.message || "" };
-      } finally {
-        if (!ctx.isDestroyed()) {
-          state.activatingConnector = false;
-          ctx.renderAll();
+        } finally {
+          state.activeAutoMountInsertInfo = null;
+          if (!ctx.isDestroyed()) {
+            state.activatingConnector = false;
+            ctx.renderAll();
+          }
         }
-      }
-    });
+      });
+    } finally {
+      lease?.release();
+    }
   }
 
   return {

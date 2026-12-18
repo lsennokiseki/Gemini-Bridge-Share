@@ -349,23 +349,41 @@ export function createModelLockController(ctx) {
 
   async function openThinkingSubmenuAndCollect(btn, thinkingTriggerEl, prevModelSig, mainPanel = null) {
     safeInstantClick(thinkingTriggerEl);
-    const deadline = Date.now() + 650;
+    const startedAt = Date.now();
+    const deadline = startedAt + 650;
+    let didHoverFallback = false;
     while (Date.now() < deadline) {
       if (destroyed) break;
-      const panelsNow = findAllOpenModelMenuPanels(doc, btn);
+      const panelsNow = findAllOpenModelMenuPanels(doc, btn, thinkingTriggerEl);
       // 优先检查新弹出的独立子菜单面板（非主菜单），再检查原地替换的嵌套面板
       const ordered = [
         ...panelsNow.filter((p) => mainPanel && p !== mainPanel),
         ...panelsNow.filter((p) => !mainPanel || p === mainPanel),
       ];
       for (const panelNow of ordered) {
+        const isSeparatePanel = Boolean(mainPanel && panelNow !== mainPanel);
         const hasNestedBar = Boolean(panelNow.querySelector?.(".nested-mode-title-bar"));
+        // 若仍停留在主菜单且「思考等级」入口还在，说明飞出式子菜单尚未弹出/切换，不能误把主菜单当子菜单
+        if (!isSeparatePanel && !hasNestedBar && findThinkingTriggerInPanel(panelNow)) {
+          continue;
+        }
         const subOpts = extractThinkingOptionsFromPanel(panelNow);
         const subSig = subOpts.map((o) => o.name).join("|");
-        const isSeparatePanel = Boolean(mainPanel && panelNow !== mainPanel);
         if (subOpts.length > 0 && (isSeparatePanel || hasNestedBar || (subSig && subSig !== prevModelSig))) {
           return { panel: panelNow, options: subOpts };
         }
+      }
+      if (!didHoverFallback && Date.now() - startedAt >= 220) {
+        didHoverFallback = true;
+        try {
+          const opts = { bubbles: true, cancelable: false, composed: true };
+          if (typeof globalThis.PointerEvent === "function") {
+            thinkingTriggerEl?.dispatchEvent?.(new globalThis.PointerEvent("pointerenter", opts));
+          }
+          if (typeof globalThis.MouseEvent === "function") {
+            thinkingTriggerEl?.dispatchEvent?.(new globalThis.MouseEvent("mouseenter", opts));
+          }
+        } catch {}
       }
       await new Promise((r) => setTimeout(r, 20));
     }
@@ -465,6 +483,7 @@ export function createModelLockController(ctx) {
         let switchedThinking = false;
         let thinkingSatisfied = !wantThinking;
         let thinkingUnavailable = false;
+        let seenThinkingOptions = [];
 
         if (shouldVisitThinking && !destroyed) {
           if (!findOpenModelMenuPanel(doc, btn)) {
@@ -489,6 +508,7 @@ export function createModelLockController(ctx) {
               const mainSig = options.map((o) => o.name).join("|");
               const sub = await openThinkingSubmenuAndCollect(btn, thinkingTrigger.el, mainSig, panel);
               if (sub.options.length > 0) {
+                seenThinkingOptions = sub.options.map((o) => o.name).slice(0, 8);
                 syncListField("availableThinkingLevels", "setAvailableThinkingLevels", sub.options.map((o) => o.name));
                 const selOpt = sub.options.find((o) => o.selected);
                 if (selOpt) {
@@ -548,6 +568,11 @@ export function createModelLockController(ctx) {
             thinkingSatisfied,
             targetUnavailable,
             thinkingUnavailable,
+            seenOptions: targetUnavailable
+              ? options.map((o) => o.name).slice(0, 8)
+              : thinkingUnavailable
+                ? seenThinkingOptions
+                : [],
           }
         );
       } finally {
@@ -684,6 +709,7 @@ export function createModelLockController(ctx) {
           target: unavailableLabel || "",
           current: res?.currentModel || "",
           inChat: !onBlankHome,
+          seenOptions: Array.isArray(res?.seenOptions) ? res.seenOptions.slice(0, 8) : [],
         });
         if (res?.targetUnavailable && config.target) {
           ctx.showToast?.(`目标模型「${config.target}」当前暂不可选（可能限流或额度紧张），本轮已暂停自动切回`, "info");

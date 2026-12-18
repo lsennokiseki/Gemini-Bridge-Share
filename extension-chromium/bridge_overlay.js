@@ -5,6 +5,7 @@ import { el, formatRemaining, isHighRiskItem } from "./renderers.js";
 import { HIJACK_GLOBAL_CSS, OVERLAY_CSS } from "./overlay/styles.js";
 import {
   extractRevealableLocalPath,
+  findComposerPill,
   isBridgeConsentCard,
   isCodeInModelReply,
   isHomeUrlPath,
@@ -41,6 +42,8 @@ import { createBridgeActionsController } from "./overlay/bridge_actions.js";
 import { createFeatureRegistry } from "./overlay/features/registry.js";
 import { createContextMeterFeature } from "./overlay/features/context_meter.js";
 import { createAutomationGuard } from "./overlay/automation_guard.js";
+import { createEditorAdapter } from "./overlay/editor_adapter.js";
+import { createComposerLock } from "./overlay/composer_lock.js";
 
 export {
   BUILTIN_GEMINI_APPS,
@@ -493,6 +496,14 @@ export function mountGeminiBridgeOverlay({
   };
 
   const automationGuard = createAutomationGuard({ now });
+  const editorAdapter = createEditorAdapter({
+    doc: document,
+    getPillEl: () => ctx.layout?.getCachedFound?.()?.pill || findComposerPill(document)?.pill || null,
+  });
+  const composerLock = createComposerLock({
+    now,
+    onTrace: (ev, detail) => ctx.appendWebTrace?.(ev, detail),
+  });
   const ctx = {
     transport,
     doc: document,
@@ -511,6 +522,8 @@ export function mountGeminiBridgeOverlay({
     now,
     featureRegistry,
     automationGuard,
+    editorAdapter,
+    composerLock,
 
     mcpActivity: null,
     chat: null,
@@ -590,6 +603,8 @@ export function mountGeminiBridgeOverlay({
     isDestroyed: () => destroyed,
     getCachedPill: () => layoutShuttle.getCachedFound()?.pill || null,
     automationGuard,
+    composerLock,
+    editorAdapter,
     onFeatureRouteChange: (prevPath, curPath) => featureRegistry.emit("onRouteChange", { prevPath, curPath }),
   });
   ctx.activationFsm = activationFsm;
@@ -630,6 +645,7 @@ export function mountGeminiBridgeOverlay({
         lastEditorInputAgeMs: state.lastEditorInputAt > 0 ? Math.max(0, Date.now() - state.lastEditorInputAt) : null,
         drawerOpen: Boolean(state.drawerOpen),
         activeApprovalsCount: Array.isArray(state.approvals) ? state.approvals.length : 0,
+        composerLock: composerLock.getSnapshot(),
       },
       fsmSnapshot: activationFsm.getDebugSnapshot(),
       featureSnapshots: featureRegistry.collectDebugSnapshots(),
@@ -1022,6 +1038,7 @@ export function mountGeminiBridgeOverlay({
       if (globalThis.__gbModelProbeHandler) delete globalThis.__gbModelProbeHandler;
       if (globalThis.__gbDomSnapshotHandler) delete globalThis.__gbDomSnapshotHandler;
       activationFsm.destroy();
+      composerLock.destroy();
       layoutShuttle.destroy?.();
       usageQuota.destroy?.();
       chatBinding.destroy?.();

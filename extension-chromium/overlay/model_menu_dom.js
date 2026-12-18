@@ -77,6 +77,9 @@ export function doesModelMatch(currentModel, targetModel) {
   const tgt = String(targetModel || "").replace(/\s+/g, " ").trim().toLowerCase();
   if (!cur || !tgt) return false;
   if (cur === tgt) return true;
+  const curNoSpace = cur.replace(/\s+/g, "");
+  const tgtNoSpace = tgt.replace(/\s+/g, "");
+  if (curNoSpace && curNoSpace === tgtNoSpace) return true;
   const escapedCur = cur.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   if (new RegExp(`(?:^|[\\s·(（/])${escapedCur}(?:$|[\\s·)）])`, "i").test(tgt)) {
     return true;
@@ -111,10 +114,43 @@ export function findModelMenuButton(doc) {
   return visible[0].btn;
 }
 
-export function readCurrentModelFromButton(btn) {
-  if (!btn) return "";
-  const primary = btn.querySelector?.(".picker-primary-text")?.textContent?.replace(/\s+/g, " ").trim();
-  if (primary) return primary;
+const ICON_LIGATURE_SET = new Set([
+  "check",
+  "check_small",
+  "check_circle",
+  "done",
+  "lock",
+  "lock_outline",
+  "chevron_right",
+  "keyboard_arrow_right",
+  "keyboard_arrow_down",
+  "arrow_right",
+  "arrow_forward_ios",
+  "navigate_next",
+  "spark",
+  "auto_awesome",
+]);
+const ICON_LIGATURE_EDGE_RE =
+  /^(?:(?:check_small|check_circle|check|done|lock_outline|lock|chevron_right|keyboard_arrow_right|keyboard_arrow_down|arrow_right|arrow_forward_ios|navigate_next)\s*)+/i;
+const ICON_LIGATURE_TRAIL_RE =
+  /(?:\s*(?:chevron_right|keyboard_arrow_right|keyboard_arrow_down|arrow_right|arrow_forward_ios|navigate_next|lock_outline|lock))+$/i;
+const THINKING_SUFFIX_RE = /\s+(低|中|高|极高|low|medium|high|minimal|max|xhigh)$/i;
+const BADGE_ONLY_RE = /^(?:新|new|beta|preview|测试版)$/i;
+const MODEL_CODENAME_RE = /^[A-Za-z0-9][A-Za-z0-9 .+-]{1,20}$/;
+
+function stripIconLigatures(text) {
+  return String(text || "")
+    .replace(ICON_LIGATURE_EDGE_RE, "")
+    .replace(ICON_LIGATURE_TRAIL_RE, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function parseButtonModelAndThinking(btn) {
+  if (!btn) return { model: "", thinking: "" };
+  const primary = btn.querySelector?.(".picker-primary-text")?.textContent?.replace(/\s+/g, " ").trim() || "";
+  const secondary = btn.querySelector?.(".picker-secondary-text")?.textContent?.replace(/\s+/g, " ").trim() || "";
+  if (primary) return { model: primary, thinking: secondary };
 
   const pillContainer = btn.querySelector?.('[data-test-id="logo-pill-label-container"]');
   if (pillContainer) {
@@ -122,27 +158,47 @@ export function readCurrentModelFromButton(btn) {
     for (const icon of clone.querySelectorAll?.("gem-icon, mat-icon, svg, .picker-secondary-text") ?? []) {
       icon.remove();
     }
-    const txt = (clone.textContent || "").replace(/\s+/g, " ").trim();
-    if (txt) return txt;
+    const txt = stripIconLigatures(clone.textContent || "");
+    if (txt) return { model: txt, thinking: secondary };
   }
 
   const aria = (btn.getAttribute?.("aria-label") || "").trim();
-  const zhMatch = aria.match(/当前模式为[“"]([^”"]+)[”"]/);
-  if (zhMatch?.[1]) return zhMatch[1].trim();
-  const enMatch = aria.match(/current\s+mode\s+is\s+[“"]?([^”"]+)[”"]?/i);
-  if (enMatch?.[1]) return enMatch[1].trim();
-  return "";
+  for (const re of [
+    /已选模型[：:]\s*(.+)$/,
+    /当前模式为[“"]([^”"]+)[”"]/,
+    /current\s+mode\s+is\s+[“"]?([^”"]+)[”"]?/i,
+    /selected\s+model[：:]\s*(.+)$/i,
+  ]) {
+    const m = aria.match(re);
+    if (m?.[1]) {
+      const cleaned = stripIconLigatures(m[1].replace(/[“”"]/g, ""));
+      const tm = cleaned.match(THINKING_SUFFIX_RE);
+      return tm ? { model: cleaned.slice(0, tm.index).trim(), thinking: tm[1].trim() } : { model: cleaned, thinking: secondary };
+    }
+  }
+
+  const liveTxt = stripIconLigatures(btn.innerText || btn.textContent || "");
+  if (liveTxt && liveTxt.length <= 40) {
+    const tm = liveTxt.match(THINKING_SUFFIX_RE);
+    return tm ? { model: liveTxt.slice(0, tm.index).trim(), thinking: tm[1].trim() } : { model: liveTxt, thinking: secondary };
+  }
+  return { model: "", thinking: secondary };
+}
+
+export function readCurrentModelFromButton(btn) {
+  return parseButtonModelAndThinking(btn).model;
 }
 
 export function readCurrentThinkingFromButton(btn) {
-  if (!btn) return "";
-  return btn.querySelector?.(".picker-secondary-text")?.textContent?.replace(/\s+/g, " ").trim() || "";
+  return parseButtonModelAndThinking(btn).thinking;
 }
 
 function isPanelVisible(panel) {
   if (!panel || !panel.isConnected) return false;
+  if (panel.getAttribute?.("aria-hidden") === "true" || panel.hidden) return false;
+  if (panel.closest?.('[aria-hidden="true"], [hidden], [inert]')) return false;
   const cs = typeof getComputedStyle === "function" ? getComputedStyle(panel) : null;
-  if (cs && (cs.display === "none" || cs.visibility === "hidden")) return false;
+  if (cs && (cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0")) return false;
   const rect = panel.getBoundingClientRect?.();
   if (rect && typeof window !== "undefined" && window.innerWidth > 0 && (rect.width < 40 || rect.height < 20)) {
     return false;
@@ -150,7 +206,7 @@ function isPanelVisible(panel) {
   return true;
 }
 
-export function findAllOpenModelMenuPanels(doc, btn = null) {
+export function findAllOpenModelMenuPanels(doc, btn = null, extraTriggerEl = null) {
   const seen = new Set();
   const panels = [];
   const pushIfVisible = (panel) => {
@@ -158,11 +214,18 @@ export function findAllOpenModelMenuPanels(doc, btn = null) {
     seen.add(panel);
     panels.push(panel);
   };
+  const pushControlledPanels = (elNode) => {
+    if (!elNode?.getAttribute) return;
+    for (const attr of ["aria-controls", "aria-owns"]) {
+      const raw = elNode.getAttribute(attr) || "";
+      for (const id of raw.split(/\s+/).filter(Boolean)) {
+        pushIfVisible(doc.getElementById?.(id));
+      }
+    }
+  };
 
-  const controlsId = btn?.getAttribute?.("aria-controls");
-  if (controlsId) {
-    pushIfVisible(doc.getElementById?.(controlsId));
-  }
+  pushControlledPanels(extraTriggerEl);
+  pushControlledPanels(btn);
 
   const selectors = [
     ".cdk-overlay-container .gds-mode-switch-menu",
@@ -207,31 +270,52 @@ function isSubmenuTriggerItem(itemEl) {
   return false;
 }
 
-function extractOptionName(itemEl) {
+function extractCleanLines(itemEl) {
+  if (!itemEl) return [];
+  // 优先读取 live DOM 的 innerText（保留多行换行，避免 cloneNode 脱离文档后文字粘连）
+  let raw = String(itemEl.innerText ?? "");
+  if (!raw.includes("\n")) {
+    const clone = itemEl.cloneNode(true);
+    for (const junk of clone.querySelectorAll?.(
+      "gem-icon, mat-icon, svg, i, [aria-hidden='true'], .mode-desc, .gem-menu-item-sublabel, .gem-menu-item-trailing-value, .gem-menu-item-badge, .mat-mdc-button-touch-target, .mat-ripple, .mat-focus-indicator, [class*='google-symbols'], [class*='material-symbols'], [class*='material-icons']"
+    ) ?? []) {
+      junk.remove();
+    }
+    raw = String(clone.innerText || clone.textContent || "");
+  }
+  const lines = [];
+  for (const part of raw.split(/\r?\n/)) {
+    const cleaned = stripIconLigatures(part);
+    if (!cleaned || ICON_LIGATURE_SET.has(cleaned.toLowerCase()) || BADGE_ONLY_RE.test(cleaned)) continue;
+    lines.push(cleaned);
+  }
+  return lines;
+}
+
+function extractOptionName(itemEl, { includeModelCodename = false } = {}) {
   if (!itemEl) return "";
   const titleNode = itemEl.querySelector?.(".mode-title, .gem-menu-item-label, .picker-primary-text");
   if (titleNode) {
     const cloneTitle = titleNode.cloneNode(true);
-    for (const junk of cloneTitle.querySelectorAll?.("gem-icon, mat-icon, svg, .gem-menu-item-badge") ?? []) {
+    for (const junk of cloneTitle.querySelectorAll?.(
+      "gem-icon, mat-icon, svg, i, [aria-hidden='true'], .gem-menu-item-badge, [class*='google-symbols'], [class*='material-symbols'], [class*='material-icons']"
+    ) ?? []) {
       junk.remove();
     }
-    const clean = (cloneTitle.textContent || "").replace(/\s+/g, " ").trim();
-    if (clean) return clean;
+    const clean = stripIconLigatures(cloneTitle.textContent || "");
+    if (clean && !ICON_LIGATURE_SET.has(clean.toLowerCase())) return clean;
   }
 
-  const clone = itemEl.cloneNode(true);
-  for (const junk of clone.querySelectorAll?.(
-    "gem-icon, mat-icon, svg, .mode-desc, .gem-menu-item-sublabel, .gem-menu-item-trailing-value, .gem-menu-item-badge, .mat-mdc-button-touch-target, .mat-ripple, .mat-focus-indicator"
-  ) ?? []) {
-    junk.remove();
+  const lines = extractCleanLines(itemEl);
+  if (lines.length === 0) return "";
+  const first = lines[0].replace(/\s+(?:新|new|beta|preview)$/i, "").trim() || lines[0];
+  if (includeModelCodename && lines.length >= 2) {
+    const second = lines[1];
+    if (MODEL_CODENAME_RE.test(second) && !first.toLowerCase().includes(second.toLowerCase())) {
+      return `${first} ${second}`;
+    }
   }
-  const raw = (clone.innerText || clone.textContent || "").trim();
-  if (!raw) return "";
-  const firstLine = raw
-    .split(/\r?\n/)
-    .map((line) => line.replace(/\s+/g, " ").trim())
-    .find(Boolean);
-  return firstLine || "";
+  return first;
 }
 
 function querySelectableItemsInPanel(panel) {
@@ -269,7 +353,7 @@ export function extractModelOptionsFromPanel(panel) {
   const options = [];
   for (const item of querySelectableItemsInPanel(panel)) {
     if (isSubmenuTriggerItem(item)) continue;
-    const name = extractOptionName(item);
+    const name = extractOptionName(item, { includeModelCodename: true });
     if (!name || IGNORED_MENU_LABELS.has(name.toLowerCase())) continue;
     const key = name.toLowerCase();
     if (seenNames.has(key)) continue;
@@ -308,7 +392,7 @@ function isOptionItemSelected(item) {
   if (item.getAttribute("aria-checked") === "true" || item.getAttribute("aria-selected") === "true") return true;
   if (item.classList?.contains("is-selected")) return true;
   const checkNode = item.querySelector?.(
-    ".mode-check, .luminous-check-icon, mat-icon[fonticon='check'], gem-icon[fonticonname='check'], mat-icon[data-mat-icon-name='check']"
+    ".mode-check, .luminous-check-icon, mat-icon[fonticon='check'], mat-icon[fonticon='check_small'], gem-icon[fonticonname='check'], gem-icon[fonticonname='check_small'], mat-icon[data-mat-icon-name='check'], mat-icon[data-mat-icon-name='check_small']"
   );
   if (checkNode) {
     const cs = typeof getComputedStyle === "function" ? getComputedStyle(checkNode) : null;
@@ -316,6 +400,15 @@ function isOptionItemSelected(item) {
       return true;
     }
   }
+  for (const icon of item.querySelectorAll?.("gem-icon, mat-icon, i, [class*='symbol'], [class*='icon'], [aria-hidden='true']") ?? []) {
+    const t = (icon.textContent || "").trim().toLowerCase();
+    if (t === "check" || t === "check_small" || t === "check_circle") {
+      const cs = typeof getComputedStyle === "function" ? getComputedStyle(icon) : null;
+      if (!cs || (cs.display !== "none" && cs.visibility !== "hidden" && cs.opacity !== "0")) return true;
+    }
+  }
+  // 兼容 React + StyleX 混淆类名（无 google-symbols / aria-hidden），live innerText 会自动忽略 display:none 元素
+  if (/(?:^|[\s\n])(?:check_small|check_circle)(?=[\s\n\u4e00-\u9fff]|$)/i.test(String(item.innerText || ""))) return true;
   return false;
 }
 
@@ -323,8 +416,11 @@ export function extractThinkingOptionsFromPanel(panel) {
   const seenNames = new Set();
   const options = [];
   for (const item of querySelectableItemsInPanel(panel)) {
+    // 排除主菜单里的子菜单触发项（例如 detached clone 文本拼接成「思考等级 低」而漏过 IGNORED_MENU_LABELS）
+    if (isSubmenuTriggerItem(item)) continue;
     const name = extractOptionName(item);
     if (!name || IGNORED_MENU_LABELS.has(name.toLowerCase())) continue;
+    if (/^(?:思考等级|thinking\s*level)/i.test(name)) continue;
     const key = name.toLowerCase();
     if (seenNames.has(key)) continue;
     seenNames.add(key);
