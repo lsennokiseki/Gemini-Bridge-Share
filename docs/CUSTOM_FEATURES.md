@@ -1,4 +1,4 @@
-# Gemini Bridge 定制增强功能清单 (`v0.1.2-mod89`)
+# Gemini Bridge 定制增强功能清单 (`v0.1.2-mod102`)
 
 本分享包基于上游 `Sword-New-New/Gemini-Bridge` `v0.1.2`（MIT）进行深度增强，**零新增第三方 Python 依赖**，完全复用上游 `v0.1.2` 的 venv 与运行机制。
 
@@ -6,7 +6,7 @@
 
 ## 1. 前端扩展增强 (`extension-chromium/`)
 
-前端已完成模块化拆分（`bridge_overlay.js` + `overlay/` 下 26 个原生 ESM 模块，含 `panels/` 与 `features/`），主要增强如下：
+前端已完成模块化拆分（`bridge_overlay.js` + `overlay/` 下 32 个原生 ESM 模块，含 `panels/` 与 `features/`），主要增强如下：
 
 1. **全会话与每轮自动挂载 `@Gemini Bridge`（防误触与非项目会话隔离）**
    - 打开 Gemini 首页或具备 Bridge 关联证据的新/历史对话且输入框为空时，自动触发一次 `@Gemini Bridge` 挂载；页面框架就绪即注入（`document_end`），遇到用户开始输入或粘贴正文会自动中止并清理临时 `@`。
@@ -34,6 +34,10 @@
 9. **高并发与单页长连接性能优化 (`api.js` / `background.js` / `consent_detector.js` / `bridge_overlay.js`)**
    - `api.js` 改用 `chrome.runtime.connectNative` 复用持久化 Native Messaging 通道（60 秒空闲自动断开、断线自动重建、15 秒单次超时防死锁），避免高频轮询反复拉起 `cmd.exe + python.exe`；`background.js` 对 `dashboard.get` 增加 450 ms 短缓存与并发合并，并对 `approvals.list` / `activity.list` 做并发去重。
    - `consent_detector.js` 增加零重排快速预筛；`bridge_overlay.js` 为 `scanRevealablePaths` 增加节点级增量缓存，并优化 `refreshAll` 静默比对与轮询调度，消除流式重排与后台多会话串联重绘风暴。
+10. **输入层统一适配、独占锁与全会话模型防降级 (`overlay/editor_adapter.js` / `overlay/composer_lock.js` / `overlay/automation_guard.js` / `overlay/model_lock.js`)**
+    - 收口全部编辑器读写、选区、异步清理与发送重放逻辑，结合三层探测与单次写入原语闭环校验，根治新版 Lexical 下 `@` 残留、项目尾巴重复或丢失；
+    - 通过 P0/P1/P2 独占锁、代际中止与发送后冷却消除挂载与发送并发竞态，并以统一自动化作用域守卫取代分散旗标，彻底废除隐式拉黑（仅认显式点击「已激活」取消）；
+    - 默认模型锁定升级为全会话防官方切走，支持会话级手动接管、思考等级三维缓存、限流/不可选自动暂停轻提示，并在 `dom_snapshot.json` 中输出挂载耗时瀑布流与编辑器/锁状态。
 
 ---
 
@@ -67,6 +71,10 @@
 
 ## 3. 近期版本变更日志
 
+- **`v0.1.2-mod101`–`mod102`（2026-12-19）**：完成输入层统一重构，新增 `overlay/editor_adapter.js`、`composer_lock.js`、`mention_menu.js` 与 `project_matcher.js`，建立 P0/P1/P2 独占锁与发送精确决策树并补充原生 CDP 回归夹具；`mod102` 修复 `auto_mount` 自持锁误判为 `locked_by_send` 的回归问题并闭合取消/芯片并发竞态。
+- **`v0.1.2-mod96`–`mod100`（2026-12-19）**：全面适配新版 React + Base-UI + Lexical 界面：实时解析 `已选模型：Neon 中` 按钮、剥离 Material Symbols 图标字形与飞出式思考等级子菜单精确识别；将项目尾巴插入改为单次发射 + 发送前 DOM 校验闭环（消除双尾巴/零尾巴），阻止首页跳转窗口抢跑自动挂载并增强 Lexical `@` 异步回退清理。
+- **`v0.1.2-mod93`–`mod95`（2026-12-18）**：升级默认模型锁定为全会话持续防官方切走（含会话级手动接管、限流自动暂停轻提示）；新增 `overlay/automation_guard.js` 统一作用域守卫、思考等级三维缓存与挂载耗时瀑布流；废除隐式猜测拉黑（仅认显式取消）；修复 `isEditorComposing` 残留卡死问题。
+- **`v0.1.2-mod90`–`mod92`（2026-12-18）**：修复多会话切换/刷新后自动跳过网页确认失效问题；屏蔽合成探测点击污染菜单计时，消除模型锁定后假卡顿并优化门控定时唤醒。
 - **`v0.1.2-mod89`（2026-12-17）**：全面适配 Gemini 新版 React + Base-UI + Lexical 界面（识别 `data-at-mention-chip="true"` 与无 `.cdk-overlay-container` 的 `at-mentions-v2` 菜单，排障快照新增编辑器芯片骨架与激活诊断）。
 - **`v0.1.2-mod85`–`mod87`（2026-12-17）**：`read_file` 多字节 UTF-8 切片边界自动对齐；底部灵动岛执行态（含后台调用胶囊）自适应瘦身；`sync_to_appdata.ps1` 同步后自动脱钩平滑拉活 MCP。
 - **`v0.1.2-mod81`–`mod84`（2026-12-17）**：架构防膨胀棘轮与插件插槽落地、激活逻辑状态机化、后端 `control_store` 按域拆仓至 `store/`；新增会话上下文 Token 估算、分模型近 24 小时发送轮次统计与后端 MCP 体量计量。
