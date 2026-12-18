@@ -1342,11 +1342,11 @@ function setupModelLockControls() {
     if (checked) {
       showToast(
         state.modelLock.target
-          ? `已开启：首页与新会话将默认切到 ${state.modelLock.target}`
+          ? `已开启：新会话与对话中将保持锁定 ${state.modelLock.target}（防官方切走）`
           : "已开启：请先从下拉框选择要锁定的模型"
       );
     } else {
-      showToast("已关闭新会话默认模型锁定");
+      showToast("已关闭默认模型锁定");
     }
   });
 
@@ -1358,7 +1358,7 @@ function setupModelLockControls() {
     if (val) {
       showToast(
         state.modelLock.enabled
-          ? `已锁定新会话默认模型：${val}`
+          ? `已锁定默认模型：${val}（全程防切走）`
           : `已选择 ${val}（勾选上方开关后生效）`
       );
     }
@@ -1372,7 +1372,7 @@ function setupModelLockControls() {
     if (val) {
       showToast(
         state.modelLock.enabled
-          ? `已锁定新会话思考等级：${val}`
+          ? `已锁定思考等级：${val}`
           : `已选择思考等级 ${val}（勾选上方开关后生效）`
       );
     } else {

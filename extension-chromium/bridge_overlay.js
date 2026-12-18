@@ -40,6 +40,7 @@ import { createConnectorActionsController } from "./overlay/connector_actions.js
 import { createBridgeActionsController } from "./overlay/bridge_actions.js";
 import { createFeatureRegistry } from "./overlay/features/registry.js";
 import { createContextMeterFeature } from "./overlay/features/context_meter.js";
+import { createAutomationGuard } from "./overlay/automation_guard.js";
 
 export {
   BUILTIN_GEMINI_APPS,
@@ -491,6 +492,7 @@ export function mountGeminiBridgeOverlay({
     layoutShuttle.persistDockState(rect, layoutShuttle.getLastIsHomeMode(), true);
   };
 
+  const automationGuard = createAutomationGuard({ now });
   const ctx = {
     transport,
     doc: document,
@@ -508,6 +510,7 @@ export function mountGeminiBridgeOverlay({
     fileCardStableMs,
     now,
     featureRegistry,
+    automationGuard,
 
     mcpActivity: null,
     chat: null,
@@ -546,6 +549,7 @@ export function mountGeminiBridgeOverlay({
     getActiveMcpSignal: () => mcpActivity.getActiveMcpSignal(),
     onGenEnded: (payload) => featureRegistry.emit("onGenEnded", payload),
     scanWebConsent: () => webConsent.scanWebConsent(),
+    recordWebConsentTurn: (path, ts) => webConsent.recordTurn(path, ts),
     setSkipWebConsent,
     submitDecision: (item, dec) => bridgeActions.submitDecision(item, dec),
     submitStopCall: (id) => bridgeActions.submitStopCall(id),
@@ -585,6 +589,7 @@ export function mountGeminiBridgeOverlay({
     appendWebTrace: (ev, detail) => mcpActivity.appendWebTrace(ev, detail),
     isDestroyed: () => destroyed,
     getCachedPill: () => layoutShuttle.getCachedFound()?.pill || null,
+    automationGuard,
     onFeatureRouteChange: (prevPath, curPath) => featureRegistry.emit("onRouteChange", { prevPath, curPath }),
   });
   ctx.activationFsm = activationFsm;
@@ -601,6 +606,7 @@ export function mountGeminiBridgeOverlay({
   const fileCards = createFileCardsController(ctx);
   ctx.fileCards = fileCards;
   const modelLock = createModelLockController(ctx);
+  ctx.modelLock = modelLock;
   featureRegistry.register(createContextMeterFeature);
 
   composerEvents.attach();
@@ -620,12 +626,15 @@ export function mountGeminiBridgeOverlay({
         connectorDraftActive: Boolean(state.connectorDraftActive),
         modelLockPending: Boolean(state.modelLockPending),
         autoActivateAttempted: Boolean(state.autoActivateAttempted),
+        isEditorComposing: Boolean(state.isEditorComposing),
+        lastEditorInputAgeMs: state.lastEditorInputAt > 0 ? Math.max(0, Date.now() - state.lastEditorInputAt) : null,
         drawerOpen: Boolean(state.drawerOpen),
         activeApprovalsCount: Array.isArray(state.approvals) ? state.approvals.length : 0,
       },
       fsmSnapshot: activationFsm.getDebugSnapshot(),
       featureSnapshots: featureRegistry.collectDebugSnapshots(),
       lastActivateDiag: state.lastActivateDiag || null,
+      activationWaterfalls: automationGuard.getRecentWaterfalls(),
     });
 
   async function refreshAll(resetDraft = false, silent = false) {

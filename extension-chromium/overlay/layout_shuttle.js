@@ -51,6 +51,7 @@ export function createLayoutShuttleController(ctx) {
       appendWebTrace: (ev, detail) => ctx.appendWebTrace?.(ev, detail),
       isDestroyed: () => ctx.isDestroyed?.(),
       getCachedPill: () => cachedFound?.pill || null,
+      automationGuard: ctx.automationGuard || null,
     });
   if (!ctx.activationFsm) ctx.activationFsm = fsm;
   const shuttleState = {

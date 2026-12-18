@@ -209,17 +209,10 @@ export function createConnectorActionsController(ctx) {
       !options?.fromSend &&
       !state.activatingConnector &&
       !state.pendingNextTurnActivate &&
-      !(state.turnSendAt > 0 && Date.now() - state.turnSendAt < 3000)
+      !(state.turnSendAt > 0 && Date.now() - state.turnSendAt < 3000) &&
+      isHomeUrlPath(curPath)
     ) {
       state.pendingHomeActivatedAt = 0;
-      if (isHomeUrlPath(curPath)) {
-        state.userDeactivatedHome = true;
-      } else {
-        ctx.chat.markChatPathDeactivated(curPath);
-        unmarkChatPathActivated(curPath);
-      }
-      ctx.activationFsm?.onUserDeactivated?.("chip_removed");
-      ctx.showToast(`已移除「${effectiveConnectorName()}」，本会话将不再自动挂载`, "info");
     }
     const next = isConnectorActiveNow();
     if (triggerRender && next !== prev) ctx.renderBottom();
@@ -252,103 +245,107 @@ export function createConnectorActionsController(ctx) {
 
   async function triggerActivateConnector(overrideName = "", options = {}) {
     if (state.activatingConnector) return { status: "busy" };
-    const silent = Boolean(options?.silent);
-    const expectedPath = typeof options?.expectedPath === "string" ? options.expectedPath : "";
-    const targetName = normalizeConnectorName(overrideName) || effectiveConnectorName();
-    state.activatingConnector = true;
-    state.connectorPicker = null;
-    if (!silent) ctx.activationFsm?.onManualActivate?.();
-    ctx.renderBottom();
-    ctx.renderTop();
-    try {
-      const res = await activateGeminiConnector({
-        doc,
-        pillEl: ctx.layout.getCachedFound()?.pill || findComposerPill(doc)?.pill || null,
-        targetName,
-        shouldAbortBeforeInsert: options?.shouldAbortBeforeInsert || null,
-        shouldAbort: options?.shouldAbort || null,
-        abortOnUserInput: Boolean(options?.abortOnUserInput),
-      });
-      if (ctx.isDestroyed()) return res;
-      state.lastActivateDiag = {
-        ts: new Date().toISOString(),
-        silent,
-        targetName,
-        status: String(res?.status || ""),
-        matchedName: String(res?.name || ""),
-        ...(res?.diag || {}),
-      };
-      if (res.status === "aborted") {
+    const runScope = (fn) =>
+      ctx.automationGuard ? ctx.automationGuard.runAutomated("connector_mount", fn) : fn();
+    return runScope(async () => {
+      const silent = Boolean(options?.silent);
+      const expectedPath = typeof options?.expectedPath === "string" ? options.expectedPath : "";
+      const targetName = normalizeConnectorName(overrideName) || effectiveConnectorName();
+      state.activatingConnector = true;
+      state.connectorPicker = null;
+      if (!silent) ctx.activationFsm?.onManualActivate?.();
+      ctx.renderBottom();
+      ctx.renderTop();
+      try {
+        const res = await activateGeminiConnector({
+          doc,
+          pillEl: ctx.layout.getCachedFound()?.pill || findComposerPill(doc)?.pill || null,
+          targetName,
+          shouldAbortBeforeInsert: options?.shouldAbortBeforeInsert || null,
+          shouldAbort: options?.shouldAbort || null,
+          abortOnUserInput: Boolean(options?.abortOnUserInput),
+        });
+        if (ctx.isDestroyed()) return res;
+        state.lastActivateDiag = {
+          ts: new Date().toISOString(),
+          silent,
+          targetName,
+          status: String(res?.status || ""),
+          matchedName: String(res?.name || ""),
+          ...(res?.diag || {}),
+        };
+        if (res.status === "aborted") {
+          if (!silent) ctx.activationFsm?.onActivateResult?.(res, { silent: false, expectedPath });
+          return res;
+        }
+        if (res.status === "activated" || res.status === "already_active") {
+          const curPath = location.pathname || "/";
+          if (expectedPath && curPath !== expectedPath) {
+            return { status: "aborted" };
+          }
+          if (res.autoDetected && res.name) {
+            setConnectorName(res.name);
+          }
+          state.connectorDraftActive = true;
+          state.staleNavEditor = null;
+          state.staleNavPath = "";
+          state.navigatingTransitionUntil = 0;
+          if (isHomeUrlPath(curPath)) {
+            state.userDeactivatedHome = false;
+            state.pendingHomeDeactivatedTransferAt = 0;
+            state.pendingHomeActivatedAt = Date.now();
+          } else if (!silent || ctx.chat.hasBridgeEvidenceForChat(curPath, doc)) {
+            if (!silent) ctx.chat.unmarkChatPathDeactivated(curPath);
+            markChatPathActivated(curPath);
+            ctx.chat.ensureSessionTicketForCurrentPath?.({ pathname: curPath });
+          }
+          if (res.status === "already_active") {
+            ctx.showToast(`当前输入框已挂载「${res.name}」，可直接发送`, "ok");
+          } else if (res.autoDetected) {
+            ctx.showToast(`已自动识别并激活「${res.name}」（已记住）`, "ok");
+          } else {
+            ctx.showToast(`已激活「${res.name}」，可直接提问`, "ok");
+          }
+        } else if (res.status === "needs_choice") {
+          if (!silent) {
+            state.connectorPicker = {
+              candidates: res.candidates || [],
+              draft: effectiveConnectorName(),
+              error: "",
+            };
+            ctx.showToast("检测到多个自定义连接，请点选一次以记住", "info");
+          }
+        } else if (res.status === "no_editor") {
+          if (!silent) ctx.showToast("未找到 Gemini 输入框，请先切到对话输入区域", "error");
+        } else if (res.status === "menu_timeout") {
+          if (!silent) ctx.showToast("未能唤起 Gemini @ 菜单，请先点一下输入框后再试", "error");
+        } else if (res.status === "click_no_effect") {
+          if (!silent) ctx.showToast(`选中「${res.name || targetName}」后未生效，请重试`, "error");
+        } else {
+          const avail =
+            Array.isArray(res.availableApps) && res.availableApps.length > 0
+              ? `（实际菜单项：${res.availableApps.slice(0, 6).join("、")}）`
+              : "";
+          if (!silent) {
+            state.connectorPicker = {
+              candidates: [],
+              draft: effectiveConnectorName(),
+              error: `菜单中未找到「${targetName}」${avail}，请确认已在 Gemini 关联本机 MCP（或前往 gemini.google.com/apps 找到「${targetName}」点 … →「立即使用」唤醒），或在下方核对连接名称。`,
+            };
+          }
+        }
         if (!silent) ctx.activationFsm?.onActivateResult?.(res, { silent: false, expectedPath });
         return res;
-      }
-      if (res.status === "activated" || res.status === "already_active") {
-        const curPath = location.pathname || "/";
-        if (expectedPath && curPath !== expectedPath) {
-          return { status: "aborted" };
-        }
-        if (res.autoDetected && res.name) {
-          setConnectorName(res.name);
-        }
-        state.connectorDraftActive = true;
-        state.staleNavEditor = null;
-        state.staleNavPath = "";
-        state.navigatingTransitionUntil = 0;
-        if (isHomeUrlPath(curPath)) {
-          state.userDeactivatedHome = false;
-          state.pendingHomeDeactivatedTransferAt = 0;
-          state.pendingHomeActivatedAt = Date.now();
-        } else if (!silent || ctx.chat.hasBridgeEvidenceForChat(curPath, doc)) {
-          if (!silent) ctx.chat.unmarkChatPathDeactivated(curPath);
-          markChatPathActivated(curPath);
-          ctx.chat.ensureSessionTicketForCurrentPath?.({ pathname: curPath });
-        }
-        if (res.status === "already_active") {
-          ctx.showToast(`当前输入框已挂载「${res.name}」，可直接发送`, "ok");
-        } else if (res.autoDetected) {
-          ctx.showToast(`已自动识别并激活「${res.name}」（已记住）`, "ok");
-        } else {
-          ctx.showToast(`已激活「${res.name}」，可直接提问`, "ok");
-        }
-      } else if (res.status === "needs_choice") {
-        if (!silent) {
-          state.connectorPicker = {
-            candidates: res.candidates || [],
-            draft: effectiveConnectorName(),
-            error: "",
-          };
-          ctx.showToast("检测到多个自定义连接，请点选一次以记住", "info");
-        }
-      } else if (res.status === "no_editor") {
-        if (!silent) ctx.showToast("未找到 Gemini 输入框，请先切到对话输入区域", "error");
-      } else if (res.status === "menu_timeout") {
-        if (!silent) ctx.showToast("未能唤起 Gemini @ 菜单，请先点一下输入框后再试", "error");
-      } else if (res.status === "click_no_effect") {
-        if (!silent) ctx.showToast(`选中「${res.name || targetName}」后未生效，请重试`, "error");
-      } else {
-        const avail =
-          Array.isArray(res.availableApps) && res.availableApps.length > 0
-            ? `（实际菜单项：${res.availableApps.slice(0, 6).join("、")}）`
-            : "";
-        if (!silent) {
-          state.connectorPicker = {
-            candidates: [],
-            draft: effectiveConnectorName(),
-            error: `菜单中未找到「${targetName}」${avail}，请确认已在 Gemini 关联本机 MCP（或前往 gemini.google.com/apps 找到「${targetName}」点 … →「立即使用」唤醒），或在下方核对连接名称。`,
-          };
+      } catch (err) {
+        if (!ctx.isDestroyed() && !silent) ctx.showToast(err?.message || "激活工具失败", "error");
+        return { status: "error", message: err?.message || "" };
+      } finally {
+        if (!ctx.isDestroyed()) {
+          state.activatingConnector = false;
+          ctx.renderAll();
         }
       }
-      if (!silent) ctx.activationFsm?.onActivateResult?.(res, { silent: false, expectedPath });
-      return res;
-    } catch (err) {
-      if (!ctx.isDestroyed() && !silent) ctx.showToast(err?.message || "激活工具失败", "error");
-      return { status: "error", message: err?.message || "" };
-    } finally {
-      if (!ctx.isDestroyed()) {
-        state.activatingConnector = false;
-        ctx.renderAll();
-      }
-    }
+    });
   }
 
   return {

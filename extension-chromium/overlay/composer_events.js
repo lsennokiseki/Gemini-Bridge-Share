@@ -12,7 +12,15 @@ export function createComposerEventsController(ctx) {
   let replayingSendClick = false;
   let autoSendTimer = null;
   let lastHandledSendEvent = null;
+  let lastCompositionAt = 0;
   let attached = false;
+  const clearCompositionState = () => {
+    state.isEditorComposing = false;
+    lastCompositionAt = 0;
+  };
+  const isAutomatedAction = () =>
+    Boolean(ctx.automationGuard?.isAutomated?.() || state.activatingConnector || state.probingModel);
+  const isGenuineUserEvent = (ev) => !isAutomatedAction() && ev?.isTrusted !== false;
 
   const isSendButtonEl = (btn) => {
     if (!btn) return false;
@@ -87,35 +95,33 @@ export function createComposerEventsController(ctx) {
     }
 
     state.projectMismatchPrompt = null;
-    let deactivatedNew = false;
-    if (!hasMention) {
-      if (isHome) {
-        state.userDeactivatedHome = true;
-        state.pendingHomeActivatedAt = 0;
-        state.pendingHomeSendAt = 0;
-        state.pendingHomeDeactivatedTransferAt = Date.now();
-        deactivatedNew = true;
-      } else if (
-        !ctx.chat.isChatPathDeactivated(curPathNow) &&
-        !ctx.chat.hasBridgeEvidenceForChat(curPathNow, doc)
-      ) {
-        ctx.chat.markChatPathDeactivated(curPathNow);
-        deactivatedNew = true;
-      }
-    } else if (isHome) {
-      state.userDeactivatedHome = false;
-      state.pendingHomeDeactivatedTransferAt = 0;
-      state.pendingHomeSendAt = Date.now();
-      state.recentHomeRedirectPath = "";
-      state.recentHomeRedirectAt = 0;
-    }
+    clearCompositionState();
     let injected = false;
     if (editor) {
       injected = Boolean(ctx.chat.maybeInjectProjectTagBeforeSend(editor));
     }
+    let deactivatedNew = false;
+    if (isHome) {
+      if (state.userDeactivatedHome && !hasMention) {
+        state.pendingHomeActivatedAt = 0;
+        state.pendingHomeSendAt = 0;
+        state.pendingHomeDeactivatedTransferAt = Date.now();
+        deactivatedNew = true;
+      } else {
+        const nowSend = Date.now();
+        state.userDeactivatedHome = false;
+        state.pendingHomeDeactivatedTransferAt = 0;
+        state.pendingHomeSendAt = nowSend;
+        state.pendingHomeActivatedAt = nowSend;
+        state.recentHomeRedirectPath = "";
+        state.recentHomeRedirectAt = 0;
+      }
+    }
     state.pendingNextTurnActivate = true;
     state.turnSendAt = Date.now();
+    ctx.recordWebConsentTurn?.(curPathNow, state.turnSendAt);
     ctx.activationFsm?.onTurnSent?.();
+    ctx.modelLock?.onTurnSent?.();
     ctx.appendWebTrace?.("send_intent", {
       hasMention,
       isHome,
@@ -208,7 +214,31 @@ export function createComposerEventsController(ctx) {
   }
 
   function isUserTypingInComposer(windowMs = 900) {
-    if (state.isEditorComposing) return true;
+    if (state.isEditorComposing) {
+      const now = Date.now();
+      const pill = ctx.layout.getCachedFound()?.pill || findComposerPill(doc)?.pill || null;
+      const editor = findComposerEditor(doc, pill);
+      const editorAlive = Boolean(editor && editor.isConnected !== false);
+      const activeEl = doc.activeElement;
+      const hasActiveElProp = activeEl !== undefined;
+      const editorFocused =
+        editorAlive &&
+        (!hasActiveElProp || Boolean(activeEl && (activeEl === editor || editor.contains?.(activeEl))));
+      const editorEmpty = Boolean(editorAlive && isEditorEmptyForAutoActivate(editor));
+      const idleMs =
+        lastCompositionAt > 0
+          ? now - lastCompositionAt
+          : state.lastEditorInputAt > 0
+            ? now - state.lastEditorInputAt
+            : Infinity;
+      if (!editorFocused || (editorEmpty && idleMs > 1500) || idleMs > 12000) {
+        clearCompositionState();
+      } else {
+        return true;
+      }
+    } else {
+      lastCompositionAt = 0;
+    }
     if (!state.lastEditorInputAt) return false;
     return Date.now() - state.lastEditorInputAt < windowMs;
   }
@@ -224,25 +254,58 @@ export function createComposerEventsController(ctx) {
   }
 
   const onEditorInputCapture = (event) => {
-    if (state.activatingConnector) return;
+    if (!isGenuineUserEvent(event)) return;
     if (isEventInsideComposer(event)) {
       state.lastEditorInputAt = Date.now();
+      if ((event.type === "input" && event.isComposing === false) || event.type === "paste") {
+        clearCompositionState();
+      }
     }
   };
 
   const onCompositionStart = (event) => {
-    if (state.activatingConnector) return;
+    if (!isGenuineUserEvent(event)) return;
     if (isEventInsideComposer(event)) {
+      const now = Date.now();
       state.isEditorComposing = true;
-      state.lastEditorInputAt = Date.now();
+      lastCompositionAt = now;
+      state.lastEditorInputAt = now;
+    }
+  };
+
+  const onCompositionUpdate = (event) => {
+    if (!isGenuineUserEvent(event)) return;
+    if (isEventInsideComposer(event)) {
+      const now = Date.now();
+      state.isEditorComposing = true;
+      lastCompositionAt = now;
+      state.lastEditorInputAt = now;
     }
   };
 
   const onCompositionEnd = (event) => {
-    if (state.activatingConnector) return;
-    if (isEventInsideComposer(event)) {
-      state.isEditorComposing = false;
+    if (isAutomatedAction()) return;
+    const wasComposing = Boolean(state.isEditorComposing);
+    clearCompositionState();
+    if (event?.isTrusted !== false && isEventInsideComposer(event)) {
       state.lastEditorInputAt = Date.now();
+    }
+    if (wasComposing && !state.autoActivateAttempted && !state.activatingConnector) {
+      ctx.layout?.syncAnchors?.(false);
+    }
+  };
+
+  const onFocusOut = (event) => {
+    if (!state.isEditorComposing) return;
+    const pill = ctx.layout.getCachedFound()?.pill || findComposerPill(doc)?.pill || null;
+    const editor = findComposerEditor(doc, pill);
+    const rel = event?.relatedTarget;
+    if (rel && editor && (rel === editor || editor.contains?.(rel))) return;
+    if (!editor || editor.isConnected === false || isEventInsideComposer(event)) {
+      clearCompositionState();
+      if (!state.autoActivateAttempted && !state.activatingConnector) {
+        ctx.layout?.syncAnchors?.(false);
+      }
     }
   };
 
@@ -266,19 +329,24 @@ export function createComposerEventsController(ctx) {
   };
 
   const onCaptureKeyDown = (event) => {
-    if (!state.activatingConnector && isEventInsideComposer(event)) {
+    if (isGenuineUserEvent(event) && isEventInsideComposer(event)) {
       if (event.isComposing || event.key === "Process") {
+        const now = Date.now();
         state.isEditorComposing = true;
-        state.lastEditorInputAt = Date.now();
-      } else if (
-        event.key !== "Shift" &&
-        event.key !== "Control" &&
-        event.key !== "Alt" &&
-        event.key !== "Meta" &&
-        event.key !== "Escape" &&
-        event.key !== "Tab"
-      ) {
-        state.lastEditorInputAt = Date.now();
+        lastCompositionAt = now;
+        state.lastEditorInputAt = now;
+      } else {
+        clearCompositionState();
+        if (
+          event.key !== "Shift" &&
+          event.key !== "Control" &&
+          event.key !== "Alt" &&
+          event.key !== "Meta" &&
+          event.key !== "Escape" &&
+          event.key !== "Tab"
+        ) {
+          state.lastEditorInputAt = Date.now();
+        }
       }
     }
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing && !event.altKey && !event.ctrlKey && !event.metaKey) {
@@ -414,7 +482,9 @@ export function createComposerEventsController(ctx) {
       ctx.setIslandExpanded?.(false);
     }
     const menuTrigger =
-      !state.activatingConnector && target instanceof Element
+      isGenuineUserEvent(event) &&
+      !state.modelLockPending &&
+      target instanceof Element
         ? target.closest("[aria-haspopup='menu'], [aria-haspopup='true'], [aria-haspopup='listbox'], button, [role='button']")
         : null;
     if (menuTrigger && isPopupMenuTriggerEl(menuTrigger)) {
@@ -436,7 +506,9 @@ export function createComposerEventsController(ctx) {
     doc.addEventListener("beforeinput", onEditorInputCapture, true);
     doc.addEventListener("paste", onEditorInputCapture, true);
     doc.addEventListener("compositionstart", onCompositionStart, true);
+    doc.addEventListener("compositionupdate", onCompositionUpdate, true);
     doc.addEventListener("compositionend", onCompositionEnd, true);
+    doc.addEventListener("focusout", onFocusOut, true);
     doc.addEventListener("keydown", onKeyDown);
     doc.addEventListener("click", onPageClick, true);
   }
@@ -450,7 +522,9 @@ export function createComposerEventsController(ctx) {
     doc.removeEventListener("beforeinput", onEditorInputCapture, true);
     doc.removeEventListener("paste", onEditorInputCapture, true);
     doc.removeEventListener("compositionstart", onCompositionStart, true);
+    doc.removeEventListener("compositionupdate", onCompositionUpdate, true);
     doc.removeEventListener("compositionend", onCompositionEnd, true);
+    doc.removeEventListener("focusout", onFocusOut, true);
     doc.removeEventListener("keydown", onKeyDown);
     doc.removeEventListener("click", onPageClick, true);
     clearTimeout(autoSendTimer);

@@ -1146,6 +1146,7 @@ export async function activateGeminiConnector({
 
   try {
     let wasEmptyBeforeAt = false;
+    let menuOpenMs = 0;
     const isUserInputInterrupt = () => {
       if (!abortOnUserInput || !wasEmptyBeforeAt) return false;
       if (hasConnectorMentionInEditor(editor, wanted)) return false;
@@ -1231,6 +1232,7 @@ export async function activateGeminiConnector({
         }
         await new Promise((r) => setTimeout(r, pollMs));
       }
+      menuOpenMs = Date.now() - startedAt;
     }
 
     if (shouldAbort?.()) {
@@ -1353,7 +1355,7 @@ export async function activateGeminiConnector({
     // 确认工具芯片确实已落入编辑器，防止菜单假关闭时误报成功并遗留孤立 '@'
     const hasChipNow = () =>
       hasConnectorMentionInEditor(editor, matched.name) || Boolean(wanted && hasConnectorMentionInEditor(editor, wanted));
-    const chipDeadline = Date.now() + 320;
+    const chipStart = Date.now(), chipDeadline = chipStart + 320;
     let chipVerified = hasChipNow();
     while (!chipVerified && Date.now() < chipDeadline) {
       if (shouldAbort?.()) break;
@@ -1364,7 +1366,7 @@ export async function activateGeminiConnector({
     const diag = {
       matchedId: matched.el?.id || "", matchedTag: matched.el?.tagName?.toLowerCase() || "",
       matchedRole: matched.el?.getAttribute?.("role") || "", menuCount: menu.all.length, menuClosed,
-      beforeTextLen, afterTextLen: afterRaw.length,
+      beforeTextLen, afterTextLen: afterRaw.length, menuOpenMs, chipConfirmMs: Date.now() - chipStart,
       hasNameAfter: Boolean(wanted && afterRaw.toLowerCase().includes(wanted.toLowerCase())),
     };
     if (!chipVerified) {

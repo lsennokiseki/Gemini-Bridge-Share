@@ -236,6 +236,14 @@ class WorkspaceAdmin:
             self.write_json(target, output)
         with self.store.tx() as db:
             self._update_catalog(db, projects=entries, default=default)
+            if not existing:
+                self.store.grant_full_policy_all_connections(
+                    db,
+                    name,
+                    entries[name],
+                    instance=self.instance,
+                    overwrite=False,
+                )
             if make_default and self.on_default:
                 self.on_default(db, name)
         self.projects.config = updated

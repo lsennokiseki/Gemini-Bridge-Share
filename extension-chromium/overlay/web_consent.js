@@ -1,6 +1,39 @@
 import { scanGeminiConsentCards } from "../consent_detector.js";
 import { isBridgeConsentCard, isHomeUrlPath, pickAutoWebConsentButton } from "./dom_helpers.js";
 
+const TURN_MAP_STORAGE_KEY = "gb_consent_turn_map_v1";
+const TURN_WINDOW_MS = 2 * 60 * 60 * 1000;
+const TURN_MAP_MAX_ENTRIES = 40;
+
+function readTurnMap(now = Date.now()) {
+  try {
+    const raw = globalThis.localStorage?.getItem?.(TURN_MAP_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return {};
+    const next = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      const ts = Number(v);
+      if (k && Number.isFinite(ts) && ts > 0 && now - ts < TURN_WINDOW_MS) {
+        next[k] = ts;
+      }
+    }
+    return next;
+  } catch {
+    return {};
+  }
+}
+
+function writeTurnMap(map) {
+  try {
+    const entries = Object.entries(map)
+      .filter(([, v]) => Number.isFinite(Number(v)) && Number(v) > 0)
+      .sort((a, b) => Number(b[1]) - Number(a[1]))
+      .slice(0, TURN_MAP_MAX_ENTRIES);
+    globalThis.localStorage?.setItem?.(TURN_MAP_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {}
+}
+
 export function createWebConsentController(ctx) {
   const { state, doc, topHost, bottomHost } = ctx;
 
@@ -9,6 +42,29 @@ export function createWebConsentController(ctx) {
   const autoConsentVerifyTimers = new Set();
   const loggedAutoBlockedKeys = new Set();
   const loggedCooldownKeys = new Set();
+
+  function getTurn(path, now = Date.now()) {
+    const norm = String(path || "/");
+    if (!norm || isHomeUrlPath(norm)) return 0;
+    const map = readTurnMap(now);
+    return Number(map[norm] || 0);
+  }
+
+  function recordTurn(path, ts = Date.now()) {
+    const norm = String(path || "/");
+    const val = Number(ts);
+    if (!Number.isFinite(val) || val <= 0) return;
+    state.turnSendAt = val;
+    if (!norm || isHomeUrlPath(norm)) return;
+    const map = readTurnMap(val);
+    map[norm] = val;
+    writeTurnMap(map);
+  }
+
+  if (!state.turnSendAt && !isHomeUrlPath(lastConsentPath)) {
+    const restored = getTurn(lastConsentPath);
+    if (restored > 0) state.turnSendAt = restored;
+  }
 
   function consentCardButtonsChanged(prevList, nextList) {
     if (prevList.length !== nextList.length) return true;
@@ -39,27 +95,29 @@ export function createWebConsentController(ctx) {
         !isHomeUrlPath(curPathNow) &&
         ((state.pendingHomeSendAt > 0 && nowNav - state.pendingHomeSendAt < 10 * 60 * 1000) ||
           (state.recentHomeRedirectPath === curPathNow && nowNav - state.recentHomeRedirectAt < 10 * 60 * 1000));
-      // 切换到其他历史会话时重置发消息时间戳，避免自动点击旧会话残留确认卡；首页发首条消息思考后正常跳转至新会话则保留
-      if (!fromHomeSendRedirect && (!state.turnSendAt || nowNav - state.turnSendAt > 15000)) {
-        const hadTurn = Boolean(state.turnSendAt || state.recentHomeRedirectPath);
-        state.turnSendAt = 0;
-        state.recentHomeRedirectPath = "";
-        state.recentHomeRedirectAt = 0;
-        if (hadTurn) {
-          ctx.appendWebTrace?.("web_consent_nav", {
-            from: prevConsentPath,
-            to: curPathNow,
-            fromHomeSendRedirect: false,
-            keptTurnSendAt: false,
-          });
-        }
-      } else if (fromHomeSendRedirect && state.turnSendAt) {
+      // 切换到其他历史会话时从持久化活跃记录恢复（仅保留近期发过消息或放行过的会话，避免自动点击陈年旧卡）；首页发首条消息跳转至新会话则继承并写入
+      if (fromHomeSendRedirect && state.turnSendAt) {
+        recordTurn(curPathNow, state.turnSendAt);
         ctx.appendWebTrace?.("web_consent_nav", {
           from: prevConsentPath,
           to: curPathNow,
           fromHomeSendRedirect: true,
           keptTurnSendAt: true,
         });
+      } else if (!fromHomeSendRedirect && (!state.turnSendAt || nowNav - state.turnSendAt > 15000)) {
+        const restoredTurnAt = getTurn(curPathNow, nowNav);
+        const hadTurn = Boolean(state.turnSendAt || state.recentHomeRedirectPath);
+        state.turnSendAt = restoredTurnAt;
+        state.recentHomeRedirectPath = "";
+        state.recentHomeRedirectAt = 0;
+        if (hadTurn || restoredTurnAt > 0) {
+          ctx.appendWebTrace?.("web_consent_nav", {
+            from: prevConsentPath,
+            to: curPathNow,
+            fromHomeSendRedirect: false,
+            keptTurnSendAt: restoredTurnAt > 0,
+          });
+        }
       }
     }
     const cards = scanGeminiConsentCards(doc, topHost).filter((c) => !bottomHost?.contains?.(c.cardEl));
@@ -69,7 +127,7 @@ export function createWebConsentController(ctx) {
     const now = Date.now();
     const COOLDOWN_MS = 500;
     const hasTurn = Boolean(state.turnSendAt);
-    const inWin = Boolean(state.turnSendAt && now - state.turnSendAt < 30 * 60 * 1000);
+    const inWin = Boolean(state.turnSendAt && now - state.turnSendAt < TURN_WINDOW_MS);
     const canAutoApprove =
       Boolean(state.skipWebConsent) &&
       !state.dashboard?.paused &&
@@ -221,6 +279,7 @@ export function createWebConsentController(ctx) {
   return {
     consentCardButtonsChanged,
     scanWebConsent,
+    recordTurn,
     getConsentDiag,
     destroy,
   };

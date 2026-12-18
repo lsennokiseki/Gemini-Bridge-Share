@@ -210,6 +210,7 @@ export function collectGeminiDomSnapshot({
   fsmSnapshot = null,
   featureSnapshots = null,
   lastActivateDiag = null,
+  activationWaterfalls = null,
 } = {}) {
   const pathname = globalThis.location?.pathname || "/";
   const isHome = isHomeUrlPath(pathname);
@@ -342,6 +343,10 @@ export function collectGeminiDomSnapshot({
       connectorDraftActive: Boolean(runtimeState?.connectorDraftActive),
       modelLockPending: Boolean(runtimeState?.modelLockPending),
       autoActivateAttempted: Boolean(runtimeState?.autoActivateAttempted),
+      isEditorComposing: Boolean(runtimeState?.isEditorComposing),
+      lastEditorInputAgeMs: Number.isFinite(Number(runtimeState?.lastEditorInputAgeMs))
+        ? Number(runtimeState.lastEditorInputAgeMs)
+        : null,
       drawerOpen: Boolean(runtimeState?.drawerOpen),
       activeApprovalsCount: Number.isFinite(Number(runtimeState?.activeApprovalsCount))
         ? Number(runtimeState.activeApprovalsCount)
@@ -353,5 +358,8 @@ export function collectGeminiDomSnapshot({
       featureSnapshots && typeof featureSnapshots === "object" && !Array.isArray(featureSnapshots)
         ? featureSnapshots
         : {},
+    activationWaterfalls: Array.isArray(activationWaterfalls)
+      ? activationWaterfalls.map((w) => (w && typeof w.path === "string" ? { ...w, path: redactGeminiPath(w.path) } : w))
+      : [],
   };
 }

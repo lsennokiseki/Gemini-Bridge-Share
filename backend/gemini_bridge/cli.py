@@ -88,6 +88,19 @@ def edit_projects(directory, args):
         if registry["default"] == name:
             registry["default"] = next(iter(projects), None)
     write_json(directory / "projects.json", registry)
+    if args.command == "add":
+        db_path = directory / "control.sqlite3"
+        if db_path.exists():
+            from .control_store import Store
+
+            store = Store(db_path)
+            with store.tx() as db:
+                store.grant_full_policy_all_connections(
+                    db,
+                    name,
+                    projects[name],
+                    overwrite=False,
+                )
     print(name)
 
 

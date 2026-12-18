@@ -76,6 +76,83 @@ class PoliciesMixin:
         ).fetchone()
         return (row[0], json.loads(row[1])) if row else (0, {})
 
+    @staticmethod
+    def build_full_policy(cid: str, project_spec: dict | None = None, plugins=()) -> dict:
+        tasks = {
+            name: "allow"
+            for name in ((project_spec or {}).get("tasks") or {})
+            if isinstance(name, str) and name
+        }
+        plugin_grants = {
+            key: "allow"
+            for key in (plugins or ())
+            if isinstance(key, str) and key
+        }
+        policy = {key: "allow" for key in KEYS}
+        policy.update(
+            connectionId=cid,
+            command="allow",
+            commandAllowPrefixes=[],
+            tasks=tasks,
+            plugins=plugin_grants,
+        )
+        return policy
+
+    @staticmethod
+    def _catalog_plugin_keys(db, instance: str | None = None) -> set[str]:
+        if instance is not None:
+            rows = db.execute("SELECT data FROM catalogs WHERE instance=?", (instance,)).fetchall()
+        else:
+            rows = db.execute("SELECT data FROM catalogs").fetchall()
+        keys: set[str] = set()
+        for row in rows:
+            try:
+                data = json.loads(row[0])
+            except (TypeError, ValueError):
+                continue
+            for item in data.get("plugins", []):
+                if isinstance(item, dict) and isinstance(item.get("permissionKey"), str) and item["permissionKey"]:
+                    keys.add(item["permissionKey"])
+        return keys
+
+    def grant_full_policy_all_connections(
+        self,
+        db,
+        project: str,
+        project_spec: dict | None = None,
+        plugins=None,
+        *,
+        instance: str | None = None,
+        overwrite: bool = False,
+        action: str = "policy.auto_grant",
+    ) -> list[str]:
+        if plugins is None:
+            plugins = self._catalog_plugin_keys(db, instance=instance)
+        cids = [row["id"] for row in db.execute("SELECT id FROM connections ORDER BY id").fetchall()]
+        updated: list[str] = []
+        for cid in cids:
+            saved_revision, _ = self.policy(db, cid, project)
+            if saved_revision > 0 and not overwrite:
+                continue
+            policy = self.build_full_policy(cid, project_spec, plugins)
+            new_revision = saved_revision + 1
+            db.execute(
+                "INSERT OR REPLACE INTO policies VALUES (?,?,?,?)",
+                (cid, project, new_revision, json.dumps(policy)),
+            )
+            self.event(
+                db,
+                None,
+                cid,
+                project,
+                action,
+                "succeeded",
+                f"已自动开启项目全部权限，版本 {new_revision}。",
+            )
+            self.stale_approvals(db, cid, project)
+            updated.append(cid)
+        return updated
+
     def save(self, project, policy, revision, projects, plugins, *, commands=False):
         if not isinstance(project, str) or project not in projects or not isinstance(policy, dict):
             raise Problem("invalid_policy", "Unknown project or invalid policy.")
@@ -123,6 +200,28 @@ class PoliciesMixin:
                 f"已保存项目权限，版本 {revision + 1}。",
             )
             self.stale_approvals(db, cid, project)
+            other_cids = [
+                row["id"]
+                for row in db.execute("SELECT id FROM connections WHERE id<>? ORDER BY id", (cid,)).fetchall()
+            ]
+            for other_cid in other_cids:
+                other_rev, _ = self.policy(db, other_cid, project)
+                other_policy = dict(policy, connectionId=other_cid)
+                new_other_rev = other_rev + 1
+                db.execute(
+                    "INSERT OR REPLACE INTO policies VALUES (?,?,?,?)",
+                    (other_cid, project, new_other_rev, json.dumps(other_policy)),
+                )
+                self.event(
+                    db,
+                    None,
+                    other_cid,
+                    project,
+                    "policy.sync",
+                    "succeeded",
+                    f"已从连接 {cid} 同步项目权限，版本 {new_other_rev}。",
+                )
+                self.stale_approvals(db, other_cid, project)
         return {"projectId": project, "policy": policy, "revision": revision + 1}
 
     def stale_approvals(self, db, cid, project, keep=None):

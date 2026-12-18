@@ -27,19 +27,24 @@ export const NAV_TRANSITION_COOLDOWN_MS = 1200;
 const MAX_TRANSITION_LOG = 40;
 
 const TRANSIENT_BACKOFF = Object.freeze({
-  model_lock_busy: { state: FSM_STATES.WAITING_MODEL_LOCK, delayMs: 260, maxDefers: 24 },
-  page_loading: { state: FSM_STATES.WAITING_PAGE_READY, delayMs: 400, maxDefers: 30 },
-  user_typing: { state: FSM_STATES.WAITING_USER_IDLE, delayMs: 500, maxDefers: 8 },
-  ui_menu_open: { state: FSM_STATES.WAITING_USER_IDLE, delayMs: 500, maxDefers: 8 },
+  model_lock_busy: { state: FSM_STATES.WAITING_MODEL_LOCK, delayMs: 180, maxDefers: 32 },
+  page_loading: { state: FSM_STATES.WAITING_PAGE_READY, delayMs: 250, maxDefers: 48 },
+  user_typing: { state: FSM_STATES.WAITING_USER_IDLE, delayMs: 350, maxDefers: 12 },
+  ui_menu_open: { state: FSM_STATES.WAITING_USER_IDLE, delayMs: 300, maxDefers: 12 },
   not_ready: { state: FSM_STATES.WAITING_PAGE_READY, delayMs: 350, maxDefers: 10 },
 });
 
-const RETRYABLE_FAILURE_STATUSES = new Set([
-  "menu_timeout",
-  "not_found",
-  "no_editor",
-  "click_no_effect",
-]);
+const RETRYABLE_FAILURE_STATUSES = new Set(["menu_timeout", "not_found", "no_editor", "click_no_effect"]);
+const TERMINAL_BLOCK_REASONS = new Set(["deactivated", "no_bridge_evidence", "already_mentioned", "paused", "transport_error"]);
+
+const BLOCK_STATE_MAP = Object.freeze({
+  deactivated: FSM_STATES.DEACTIVATED,
+  model_lock_busy: FSM_STATES.WAITING_MODEL_LOCK,
+  page_loading: FSM_STATES.WAITING_PAGE_READY,
+  user_typing: FSM_STATES.WAITING_USER_IDLE,
+  ui_menu_open: FSM_STATES.WAITING_USER_IDLE,
+  already_mentioned: FSM_STATES.ACTIVE,
+});
 
 /**
  * Create the frontend connector activation finite-state machine.
@@ -64,6 +69,7 @@ export function createActivationFsm(deps) {
     appendWebTrace,
     isDestroyed = () => false,
     getCachedPill = () => null,
+    automationGuard = null,
   } = deps;
 
   let currentState = FSM_STATES.IDLE;
@@ -72,14 +78,40 @@ export function createActivationFsm(deps) {
   let timerId = null;
   let hasNavigatedRoute = false;
   let lastAutoSkipKey = "";
+  let gateBlockedReason = "";
+  let gateBlockedAt = 0;
+  let cycleOpenedForEpoch = false;
   const transitions = [];
 
   const currentPath = () => getLocation()?.pathname || "/";
-  const clearTimer = () => {
-    if (timerId) {
-      clearTimeout(timerId);
-      timerId = null;
+  const flushGateWait = (nowTs = Date.now()) => {
+    if (gateBlockedReason && gateBlockedAt > 0) {
+      automationGuard?.markStage?.("gateWait", Math.max(0, nowTs - gateBlockedAt), { reason: gateBlockedReason });
     }
+    gateBlockedReason = "";
+    gateBlockedAt = 0;
+  };
+  const noteGateBlocked = (reason, nowTs = Date.now()) => {
+    if (!reason || gateBlockedReason === reason) return;
+    flushGateWait(nowTs);
+    gateBlockedReason = reason;
+    gateBlockedAt = nowTs;
+  };
+  const startWaterfallCycle = (path, trigger) => {
+    gateBlockedReason = "";
+    gateBlockedAt = 0;
+    cycleOpenedForEpoch = true;
+    automationGuard?.beginCycle?.({ path, isHome: isHomeUrlPath(path), trigger });
+  };
+  const endWaterfallCycle = (outcome, nowTs = Date.now()) => {
+    flushGateWait(nowTs);
+    return automationGuard?.finishCycle?.(outcome) || null;
+  };
+  const clearTimer = () => { if (timerId) { clearTimeout(timerId); timerId = null; } };
+  const resetCounters = (clearSkip = true) => {
+    runAttempt = 0;
+    deferAttempt = 0;
+    if (clearSkip) lastAutoSkipKey = "";
   };
 
   function pushTransition(from, event, to, reason = "", path = currentPath()) {
@@ -204,26 +236,29 @@ export function createActivationFsm(deps) {
     const nowEditor = findComposerEditor(doc, getCachedPill?.() || null);
     const reason = evaluateBlock(nowPath, nowEditor);
     if (reason) {
+      noteGateBlocked(reason);
       if (TRANSIENT_BACKOFF[reason]) {
         if (!scheduleTransientBackoff(reason, "timer")) {
+          endWaterfallCycle(`${reason}_budget_exhausted`);
           transition("TICK_GATE", { targetState: FSM_STATES.IDLE, reason: `${reason}_budget_exhausted`, path: nowPath });
         }
         return;
       }
       appendWebTrace?.("auto_activate_skip", { reason, phase: "timer" });
-      const nextState =
-        reason === "deactivated" ? FSM_STATES.DEACTIVATED : reason === "already_mentioned" ? FSM_STATES.ACTIVE : FSM_STATES.IDLE;
-      transition("TICK_GATE", { targetState: nextState, reason, path: nowPath });
+      if (reason !== "not_ready" && reason !== "not_empty") endWaterfallCycle(reason);
+      transition("TICK_GATE", { targetState: BLOCK_STATE_MAP[reason] || FSM_STATES.IDLE, reason, path: nowPath });
       return;
     }
     if (state.activatingConnector) {
+      noteGateBlocked("not_ready");
       scheduleTransientBackoff("not_ready", "timer");
       return;
     }
 
+    flushGateWait();
     transition("TICK_GATE", { targetState: FSM_STATES.ACTIVATING, reason: "dispatch", path: nowPath });
     const attemptSnapshot = runAttempt;
-    const deferSnapshot = deferAttempt;
+    const connStart = Date.now();
     const res = await triggerActivateConnector("", {
       silent: true,
       expectedPath: nowPath,
@@ -236,6 +271,11 @@ export function createActivationFsm(deps) {
     });
     if (isDestroyed()) return;
 
+    automationGuard?.markStage?.("connector", Date.now() - connStart, {
+      menuOpenMs: res?.diag?.menuOpenMs || 0,
+      chipConfirmMs: res?.diag?.chipConfirmMs || 0,
+      status: String(res?.status || "unknown"),
+    });
     appendWebTrace?.("auto_activate_run", {
       attempt: attemptSnapshot,
       deferAttempt,
@@ -251,8 +291,8 @@ export function createActivationFsm(deps) {
     const nowPath = currentPath();
 
     if (status === "activated" || status === "already_active") {
-      runAttempt = 0;
-      deferAttempt = 0;
+      resetCounters(false);
+      endWaterfallCycle(status);
       return { to: FSM_STATES.ACTIVE, reason: status };
     }
     if (status === "aborted") {
@@ -260,16 +300,19 @@ export function createActivationFsm(deps) {
       if (detail.silent) appendWebTrace?.("auto_activate_skip", { reason: abortReason, phase: "result" });
       if (abortReason === "user_edited") {
         state.autoActivateAttempted = true;
+        endWaterfallCycle("aborted_user_edited");
         return { to: FSM_STATES.IDLE, reason: abortReason };
       }
       const spec = TRANSIENT_BACKOFF[abortReason];
       if (spec) {
         if (deferAttempt < 24 && nowPath === expectedPath && canRetryEditorOnPath(nowPath)) {
           deferAttempt += 1;
+          noteGateBlocked(abortReason);
           scheduleAttempt(450);
           return { to: spec.state, reason: abortReason };
         }
         if (!state.activatingConnector) state.autoActivateAttempted = false;
+        endWaterfallCycle(`${abortReason}_no_retry`);
         return { to: spec.state, reason: `${abortReason}_no_retry` };
       }
       if (detail.silent && runAttempt < RETRY_DELAYS.length && nowPath === expectedPath && canRetryEditorOnPath(nowPath)) {
@@ -277,6 +320,7 @@ export function createActivationFsm(deps) {
         scheduleAttempt(450);
         return { to: FSM_STATES.RETRY_BACKOFF, reason: abortReason };
       }
+      endWaterfallCycle(`aborted_${abortReason}`);
       return { to: FSM_STATES.IDLE, reason: abortReason };
     }
     if (detail.silent && !isDestroyed() && RETRYABLE_FAILURE_STATUSES.has(status) && runAttempt < RETRY_DELAYS.length && nowPath === expectedPath) {
@@ -286,6 +330,7 @@ export function createActivationFsm(deps) {
       return { to: FSM_STATES.RETRY_BACKOFF, reason: status };
     }
     state.autoActivateAttempted = true;
+    endWaterfallCycle(status === "needs_choice" ? "needs_choice" : status);
     return { to: FSM_STATES.IDLE, reason: status === "needs_choice" ? "needs_choice" : status };
   }
 
@@ -298,27 +343,26 @@ export function createActivationFsm(deps) {
     switch (event) {
       case "ROUTE_CHANGE":
         clearTimer();
-        runAttempt = 0;
-        deferAttempt = 0;
-        lastAutoSkipKey = "";
+        resetCounters();
         state.autoActivateAttempted = false;
         state.pendingNextTurnActivate = false;
+        state.isEditorComposing = false;
+        state.lastEditorInputAt = 0;
         to = isPathDeactivated(path) ? FSM_STATES.DEACTIVATED : FSM_STATES.IDLE;
         reason = reason || "route_change";
         break;
       case "USER_DEACTIVATE":
         clearTimer();
-        runAttempt = 0;
-        deferAttempt = 0;
+        resetCounters(false);
         state.autoActivateAttempted = true;
+        endWaterfallCycle("user_deactivated");
         to = FSM_STATES.DEACTIVATED;
         reason = reason || "user_deactivate";
         break;
       case "MANUAL_ACTIVATE":
         clearTimer();
-        runAttempt = 0;
-        deferAttempt = 0;
-        lastAutoSkipKey = "";
+        resetCounters();
+        if (!automationGuard?.hasActiveCycle?.()) startWaterfallCycle(path, "manual_activate");
         to = FSM_STATES.ACTIVATING;
         reason = reason || "manual_activate";
         break;
@@ -338,17 +382,15 @@ export function createActivationFsm(deps) {
         break;
       case "TURN_SENT":
         clearTimer();
-        runAttempt = 0;
-        deferAttempt = 0;
+        resetCounters(false);
+        endWaterfallCycle("turn_sent");
         to = FSM_STATES.IDLE;
         reason = reason || "turn_sent";
         break;
       case "EDITOR_CLEARED_AFTER_SEND":
         state.pendingNextTurnActivate = false;
         state.autoActivateAttempted = false;
-        runAttempt = 0;
-        deferAttempt = 0;
-        lastAutoSkipKey = "";
+        resetCounters();
         to = isPathDeactivated(path) ? FSM_STATES.DEACTIVATED : FSM_STATES.IDLE;
         reason = reason || "editor_cleared";
         break;
@@ -356,9 +398,7 @@ export function createActivationFsm(deps) {
         state.pendingNextTurnActivate = false;
         if (detail.resetAttempt) {
           state.autoActivateAttempted = false;
-          runAttempt = 0;
-          deferAttempt = 0;
-          lastAutoSkipKey = "";
+          resetCounters();
         }
         to = isPathDeactivated(path) ? FSM_STATES.DEACTIVATED : FSM_STATES.IDLE;
         reason = reason || "pending_turn_timeout";
@@ -440,6 +480,12 @@ export function createActivationFsm(deps) {
     }
 
     transition("ROUTE_CHANGE", { path: curPath, reason: homeRedirect ? "home_redirect" : "nav" });
+    if (isAutoActivateChatPath(curPath)) {
+      startWaterfallCycle(curPath, homeRedirect ? "home_redirect" : "route_change");
+    } else {
+      endWaterfallCycle("route_away");
+      cycleOpenedForEpoch = false;
+    }
     const nextActivated = syncConnectorActiveState?.(false, { fromNavigation: true, prevPath });
     if (nextActivated !== prevActivated) renderBottom?.(true);
     appendWebTrace?.("nav_redirect", {
@@ -453,7 +499,7 @@ export function createActivationFsm(deps) {
     deps.onFeatureRouteChange?.(prevPath, curPath);
   }
 
-  function onDomTick(curPath = currentPath(), cachedFound = null) {
+  function onDomTick(curPath = currentPath(), cachedFound = null, options = null) {
     if (isDestroyed()) return;
     const pill = cachedFound?.pill || getCachedPill?.() || null;
 
@@ -465,34 +511,32 @@ export function createActivationFsm(deps) {
       if (isEmptyNoChip(editorAfterSend)) {
         syncConnectorActiveState?.(false, { fromSend: true });
         transition("EDITOR_CLEARED_AFTER_SEND", { path: curPath });
+        if (isAutoActivateChatPath(curPath)) startWaterfallCycle(curPath, "next_turn");
       } else if (elapsed > PENDING_NEXT_TURN_TIMEOUT_MS) {
         const canReset = isEmptyNoChip(editorAfterSend || findComposerEditor(doc, pill));
         transition("PENDING_TURN_TIMEOUT", { path: curPath, resetAttempt: canReset });
+        if (canReset && isAutoActivateChatPath(curPath)) startWaterfallCycle(curPath, "pending_turn_timeout");
       }
     }
 
     if (transport?.mode !== "extension" || !isAutoActivateChatPath(curPath) || state.autoActivateAttempted || state.activatingConnector) {
       return;
     }
+    if (!cycleOpenedForEpoch) startWaterfallCycle(curPath, "initial_load");
 
     const blockReason = evaluateBlock(curPath, () => findComposerEditor(doc, pill));
     if (blockReason) {
       const logged = logGateSkip(curPath, blockReason);
-      const stateMap = {
-        deactivated: FSM_STATES.DEACTIVATED,
-        model_lock_busy: FSM_STATES.WAITING_MODEL_LOCK,
-        page_loading: FSM_STATES.WAITING_PAGE_READY,
-        user_typing: FSM_STATES.WAITING_USER_IDLE,
-        ui_menu_open: FSM_STATES.WAITING_USER_IDLE,
-        already_mentioned: FSM_STATES.ACTIVE,
-      };
-      const targetState = stateMap[blockReason];
-      if (blockReason === "page_loading") {
-        if (!timerId && deferAttempt < TRANSIENT_BACKOFF.page_loading.maxDefers) {
-          transition("TICK_GATE", { targetState, reason: blockReason, path: curPath, forceLog: logged });
-          deferAttempt += 1;
-          scheduleAttempt(TRANSIENT_BACKOFF.page_loading.delayMs);
-        }
+      noteGateBlocked(blockReason);
+      if (TERMINAL_BLOCK_REASONS.has(blockReason)) endWaterfallCycle(blockReason);
+      const targetState = BLOCK_STATE_MAP[blockReason];
+      const spec = (blockReason === "page_loading" || blockReason === "ui_menu_open" || blockReason === "user_typing")
+        ? TRANSIENT_BACKOFF[blockReason]
+        : null;
+      if (spec && !timerId && deferAttempt < spec.maxDefers) {
+        transition("TICK_GATE", { targetState, reason: blockReason, path: curPath, forceLog: logged });
+        deferAttempt += 1;
+        scheduleAttempt(spec.delayMs);
       } else if (targetState) {
         transition("TICK_GATE", { targetState, reason: blockReason, path: curPath, forceLog: logged });
       }
@@ -500,8 +544,10 @@ export function createActivationFsm(deps) {
     }
 
     lastAutoSkipKey = "";
+    flushGateWait();
     state.autoActivateAttempted = true;
-    const initialDelayMs = !hasNavigatedRoute && isHomeUrlPath(curPath) && !hasVisibleChatTurn(doc) ? 140 : 420;
+    const isBlankHome = isHomeUrlPath(curPath) && !hasVisibleChatTurn(doc);
+    const initialDelayMs = options?.immediate ? 20 : isBlankHome ? 120 : 260;
     transition("TICK_GATE", { targetState: FSM_STATES.ACTIVATING, reason: "scheduled", path: curPath });
     scheduleAttempt(initialDelayMs);
   }
@@ -522,7 +568,7 @@ export function createActivationFsm(deps) {
       if (isDestroyed()) return;
       const curPath = currentPath();
       transition("MODEL_LOCK_SETTLED", { path: curPath, didSwitch: Boolean(didSwitch) });
-      if (!state.autoActivateAttempted && !state.activatingConnector) onDomTick(curPath, null);
+      if (!state.autoActivateAttempted && !state.activatingConnector) onDomTick(curPath, null, { immediate: true });
     },
     onTurnSent: () => transition("TURN_SENT", { path: currentPath() }),
     onUserDeactivated: (reason = "user_deactivate") => transition("USER_DEACTIVATE", { path: currentPath(), reason }),
@@ -531,11 +577,7 @@ export function createActivationFsm(deps) {
     clearTimer,
     getState: () => currentState,
     getDebugSnapshot: () => ({
-      state: currentState,
-      runAttempt,
-      deferAttempt,
-      pendingNextTurn: Boolean(state.pendingNextTurnActivate),
-      transitions: transitions.slice(),
+      state: currentState, runAttempt, deferAttempt, pendingNextTurn: Boolean(state.pendingNextTurnActivate), transitions: transitions.slice(),
     }),
     destroy: clearTimer,
   };

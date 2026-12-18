@@ -154,6 +154,9 @@ export function createWebConsentUiPanel(ctx) {
     state.handledCardEls.add(activeCard.cardEl);
     if (hostEl) state.handledCardEls.add(hostEl);
     state.handledFingerprints.set(activeCard.fingerprint, Date.now());
+    if (kind === "once" || kind === "persistent") {
+      ctx.recordWebConsentTurn?.(globalThis.location?.pathname || "/", Date.now());
+    }
     state.detectedConsentCards = state.detectedConsentCards.filter(
       (c) => c.cardEl !== activeCard.cardEl && (c.hideEl || c.cardEl) !== hostEl
     );
