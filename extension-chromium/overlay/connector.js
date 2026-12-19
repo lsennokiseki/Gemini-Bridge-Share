@@ -117,6 +117,24 @@ export function deactivateGeminiConnector({ doc = document, pillEl = null, targe
   return { status: "deactivated", removedFromEditor: Boolean(res.removed), name: wanted };
 }
 
+export async function deactivateGeminiConnectorAsync({ doc = document, pillEl = null, targetName = "", editorAdapter = null, signal = null, waitMs = 45 } = {}) {
+  const adapter = editorAdapter || createEditorAdapter({ doc, getPillEl: () => pillEl });
+  const editor = adapter.findEditor(pillEl);
+  const wanted = normalizeConnectorName(targetName);
+  if (!editor || !wanted) return { status: "deactivated", removedFromEditor: false, stillPresent: false, aborted: false, method: "none", engine: "unknown", steps: [], name: wanted };
+  const res = await adapter.removeMentionChipAsync(editor, wanted, { signal, waitMs });
+  return {
+    status: "deactivated",
+    removedFromEditor: Boolean(res.removed),
+    stillPresent: Boolean(res.stillPresent),
+    aborted: Boolean(res.aborted),
+    method: res.method || "none",
+    engine: res.engine || "unknown",
+    steps: Array.isArray(res.steps) ? res.steps : [],
+    name: wanted,
+  };
+}
+
 export async function activateGeminiConnector({
   doc = document,
   pillEl = null,

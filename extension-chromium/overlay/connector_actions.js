@@ -1,7 +1,7 @@
 import { findComposerPill, isHomeUrlPath } from "./dom_helpers.js";
 import {
   activateGeminiConnector,
-  deactivateGeminiConnector,
+  deactivateGeminiConnectorAsync,
   findComposerEditor,
   hasConnectorMentionInEditor,
   isAppFooterText,
@@ -50,6 +50,10 @@ export function createConnectorActionsController(ctx) {
   }
 
   let unsubConnectorStorage = null;
+  let deactivatingConnector = false;
+  let deactivateSeq = 0;
+  let deactivateResidualPath = "";
+  let deactivatedBounceGuard = null;
   if (typeof transport.getConnectorName === "function") {
     Promise.resolve(transport.getConnectorName())
       .then((saved) => {
@@ -151,6 +155,8 @@ export function createConnectorActionsController(ctx) {
     const now = Date.now();
 
     if (options?.fromNavigation) {
+      deactivateResidualPath = "";
+      deactivatedBounceGuard = null;
       state.navigatingTransitionUntil = now + 1200;
       state.staleNavEditor = inDraft ? editor : null;
       state.staleNavPath = inDraft ? String(options?.prevPath || "") : "";
@@ -170,6 +176,7 @@ export function createConnectorActionsController(ctx) {
     }
 
     if (!inDraft) {
+      deactivateResidualPath = "";
       if (state.staleNavEditor || state.navigatingTransitionUntil > 0) {
         state.staleNavEditor = null;
         state.staleNavPath = "";
@@ -186,9 +193,26 @@ export function createConnectorActionsController(ctx) {
         if (triggerRender && next !== prev) ctx.renderBottom();
         return next;
       }
+      if (deactivatingConnector) {
+        return isConnectorActiveNow();
+      }
       state.staleNavEditor = null;
       state.staleNavPath = "";
       state.navigatingTransitionUntil = 0;
+      const normCur = normalizeActivatedChatPath(curPath);
+      const bounceHit = Boolean(deactivatedBounceGuard && deactivatedBounceGuard.path === normCur && now < deactivatedBounceGuard.until);
+      if (bounceHit || (deactivateResidualPath && deactivateResidualPath === normCur)) {
+        if (bounceHit) {
+          deactivateResidualPath = normCur;
+          deactivatedBounceGuard = null;
+          ctx.appendWebTrace?.("deactivate_bounce", { path: normCur });
+          ctx.showToast?.(`「${effectiveConnectorName()}」标签被编辑器恢复，请按 Backspace 手动删除`, "error");
+        }
+        state.connectorDraftActive = true;
+        const next = isConnectorActiveNow();
+        if (triggerRender && next !== prev) ctx.renderBottom();
+        return next;
+      }
     }
 
     state.connectorDraftActive = inDraft;
@@ -222,8 +246,10 @@ export function createConnectorActionsController(ctx) {
   function triggerDeactivateConnector() {
     const targetName = effectiveConnectorName();
     const curPath = location.pathname || "/";
+    const normCur = normalizeActivatedChatPath(curPath);
     const lock = ctx.composerLock || null;
-    // 先同步落地用户取消意图，防止 auto_mount 异步清理期间紧接发送/跳转丢失取消态
+    const mySeq = ++deactivateSeq;
+    // 先同步落地用户取消意图，防止异步清理/框架回弹期间丢失取消态
     state.connectorDraftActive = false;
     state.pendingHomeActivatedAt = 0;
     if (isHomeUrlPath(curPath)) state.userDeactivatedHome = true;
@@ -231,29 +257,84 @@ export function createConnectorActionsController(ctx) {
     state.pendingNextTurnActivate = false;
     unmarkChatPathActivated(curPath);
     state.connectorPicker = null;
+    deactivateResidualPath = normCur;
+    deactivatedBounceGuard = null;
     ctx.activationFsm?.onUserDeactivated?.("button_click");
-    const runSyncDeact = () => {
-      const res = deactivateGeminiConnector({
-        doc,
-        pillEl: ctx.layout.getCachedFound()?.pill || findComposerPill(doc)?.pill || null,
-        targetName,
-        editorAdapter: ctx.editorAdapter || null,
-      });
-      ctx.showToast(
-        res?.removedFromEditor ? `已取消激活并移除「${targetName}」` : `已取消激活「${targetName}」`,
-        "info"
-      );
+    const initPill = ctx.layout.getCachedFound()?.pill || findComposerPill(doc)?.pill || null;
+    const initEditor = findComposerEditor(doc, initPill);
+    const hasChipNow = Boolean(initEditor && targetName && hasConnectorMentionInEditor(initEditor, targetName));
+    if (!hasChipNow) {
+      deactivatingConnector = false;
+      deactivateResidualPath = "";
+      ctx.showToast(`已取消激活「${targetName}」`, "info");
       ctx.renderAll();
-      return res;
+      return { status: "deactivated", removedFromEditor: false, stillPresent: false, method: "none", name: targetName };
+    }
+    deactivatingConnector = true;
+    ctx.renderAll();
+    const runDeactWithLease = async (lease) => {
+      const runScope = (fn) =>
+        ctx.automationGuard ? ctx.automationGuard.runAutomated("connector_deactivate", fn) : fn();
+      try {
+        if (ctx.isDestroyed() || deactivateSeq !== mySeq || (location.pathname || "/") !== curPath || lease?.signal?.aborted) {
+          return { status: "aborted", reason: "superseded" };
+        }
+        const res = await runScope(() =>
+          deactivateGeminiConnectorAsync({
+            doc,
+            pillEl: ctx.layout.getCachedFound()?.pill || findComposerPill(doc)?.pill || null,
+            targetName,
+            editorAdapter: ctx.editorAdapter || null,
+            signal: lease?.signal || null,
+          })
+        );
+        if (ctx.isDestroyed() || deactivateSeq !== mySeq || (location.pathname || "/") !== curPath) {
+          return res;
+        }
+        ctx.appendWebTrace?.("deactivate_diag", {
+          engine: res?.engine || "unknown",
+          method: res?.method || "none",
+          removed: Boolean(res?.removedFromEditor),
+          stillPresent: Boolean(res?.stillPresent),
+          aborted: Boolean(res?.aborted),
+          steps: Array.isArray(res?.steps) ? res.steps.slice(0, 8) : [],
+        });
+        if (res?.aborted) return res;
+        if (res?.stillPresent) {
+          deactivateResidualPath = normCur;
+          state.connectorDraftActive = true;
+          ctx.showToast(`未能自动移除「${targetName}」标签，请按 Backspace 手动删除`, "error");
+        } else {
+          deactivateResidualPath = "";
+          if (res?.removedFromEditor) deactivatedBounceGuard = { path: normCur, until: Date.now() + 1000 };
+          state.connectorDraftActive = false;
+          ctx.showToast(
+            res?.removedFromEditor ? `已取消激活并移除「${targetName}」` : `已取消激活「${targetName}」`,
+            "info"
+          );
+        }
+        ctx.renderAll();
+        return res;
+      } finally {
+        if (deactivateSeq === mySeq) deactivatingConnector = false;
+        lease?.release();
+      }
     };
     if (lock?.getHolder?.() === "auto_mount") {
       return lock.acquireWithPreempt("manual_deactivate", { reason: "manual_deactivate" }).then((acq) => {
-        if (!acq.acquired) return { status: "aborted", reason: acq.reason };
-        try { return runSyncDeact(); } finally { acq.lease.release(); }
+        if (!acq.acquired) {
+          if (deactivateSeq === mySeq) deactivatingConnector = false;
+          return { status: "aborted", reason: acq.reason };
+        }
+        return runDeactWithLease(acq.lease);
       });
     }
     const acq = lock?.tryAcquireSync?.("manual_deactivate") || null;
-    try { return runSyncDeact(); } finally { acq?.lease?.release(); }
+    if (lock && !acq?.acquired) {
+      deactivatingConnector = false;
+      return { status: "aborted", reason: acq?.reason || "locked" };
+    }
+    return runDeactWithLease(acq?.lease || null);
   }
 
   async function triggerActivateConnector(overrideName = "", options = {}) {
@@ -277,7 +358,11 @@ export function createConnectorActionsController(ctx) {
         const targetName = normalizeConnectorName(overrideName) || effectiveConnectorName();
         state.activatingConnector = true;
         state.connectorPicker = null;
-        if (!silent) ctx.activationFsm?.onManualActivate?.();
+        if (!silent) {
+          deactivateResidualPath = "";
+          deactivatedBounceGuard = null;
+          ctx.activationFsm?.onManualActivate?.();
+        }
         ctx.renderBottom();
         ctx.renderTop();
         try {
@@ -302,7 +387,11 @@ export function createConnectorActionsController(ctx) {
           ...(res?.diag || {}),
         };
         if (res.status === "aborted") {
-          if (!silent) ctx.activationFsm?.onActivateResult?.(res, { silent: false, expectedPath });
+          if (!silent) {
+          deactivateResidualPath = "";
+          deactivatedBounceGuard = null;
+          ctx.activationFsm?.onActivateResult?.(res, { silent: false, expectedPath });
+        }
           return res;
         }
         if (res.status === "activated" || res.status === "already_active") {
@@ -361,7 +450,11 @@ export function createConnectorActionsController(ctx) {
             };
           }
         }
-        if (!silent) ctx.activationFsm?.onActivateResult?.(res, { silent: false, expectedPath });
+        if (!silent) {
+          deactivateResidualPath = "";
+          deactivatedBounceGuard = null;
+          ctx.activationFsm?.onActivateResult?.(res, { silent: false, expectedPath });
+        }
         return res;
       } catch (err) {
         if (!ctx.isDestroyed() && !silent) ctx.showToast(err?.message || "激活工具失败", "error");

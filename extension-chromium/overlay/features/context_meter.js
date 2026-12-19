@@ -22,7 +22,7 @@ const DOM_SCROLL_THROTTLE_MS = 4000;
 export function estimateTokens(text) {
   if (typeof text !== "string" || !text) return 0;
   const cjk = text.match(CJK_CHAR_RE)?.length || 0;
-  return Math.ceil(cjk / 1.4 + (text.length - cjk) / 3.8);
+  return Math.ceil(cjk / 1.1 + (text.length - cjk) / 3.8);
 }
 
 export function formatCompactTokens(tokens) {

@@ -149,6 +149,14 @@ function findFirstTextNode(root) {
   return null;
 }
 
+function findLastTextNode(root) {
+  if (!root) return null;
+  if (root.nodeType === 3) return root;
+  const kids = root.childNodes || [];
+  for (let i = kids.length - 1; i >= 0; i--) { const hit = findLastTextNode(kids[i]); if (hit) return hit; }
+  return null;
+}
+
 function locateTextPoint(block, offset, skipZeroWidth) {
   let rem = Math.max(0, offset), hit = null;
   const walk = (node) => {
@@ -463,6 +471,73 @@ export function createEditorAdapter({ doc = globalThis.document || null, getPill
     return { cleaned: !remainingText.startsWith("@") && remainingText.trim() !== suffix.trim(), remainingText, method: methodUsed };
   }
 
+  function fireBeforeInputDelete(ed, range, inputType = "deleteContentBackward") {
+    let bi = null;
+    if (range && typeof globalThis.StaticRange === "function" && typeof globalThis.InputEvent === "function") {
+      try {
+        const sr = new globalThis.StaticRange({ startContainer: range.startContainer, startOffset: range.startOffset, endContainer: range.endContainer, endOffset: range.endOffset });
+        bi = new globalThis.InputEvent("beforeinput", { inputType, data: null, bubbles: true, cancelable: true, composed: true, targetRanges: [sr] });
+      } catch { bi = null; }
+    }
+    if (!bi) bi = makeInputEvent("beforeinput", inputType, null);
+    if (bi) ed.dispatchEvent?.(bi);
+    return bi;
+  }
+
+  function selectChipRange(chip, { collapseEnd = false, forceSelectNode = false } = {}) {
+    const sel = getSel();
+    if (!sel || typeof doc.createRange !== "function" || !chip) return null;
+    const r = doc.createRange();
+    try {
+      const ft = !forceSelectNode ? findFirstTextNode(chip) : null, lt = !forceSelectNode ? findLastTextNode(chip) : null;
+      if (collapseEnd) {
+        if (lt) { r.setStart(lt, String(lt.nodeValue ?? "").length); r.collapse?.(true); }
+        else if (typeof r.setStartAfter === "function") { r.setStartAfter(chip); r.collapse?.(true); }
+        else { r.selectNode?.(chip); r.collapse?.(false); }
+      } else if (ft && lt && typeof r.setEnd === "function") {
+        r.setStart(ft, 0); r.setEnd(lt, String(lt.nodeValue ?? "").length);
+      } else { r.selectNode?.(chip); }
+      sel.removeAllRanges(); sel.addRange(r);
+      try { doc.dispatchEvent?.(new Event("selectionchange")); } catch {}
+      return r;
+    } catch { return null; }
+  }
+
+  function selectAllInEditor(ed) {
+    const sel = getSel();
+    if (!sel || typeof doc.createRange !== "function" || !ed) return null;
+    try {
+      const r = doc.createRange();
+      const ft = findFirstTextNode(ed), lt = findLastTextNode(ed);
+      if (ft && lt && typeof r.setEnd === "function") { r.setStart(ft, 0); r.setEnd(lt, String(lt.nodeValue ?? "").length); }
+      else r.selectNodeContents?.(ed);
+      sel.removeAllRanges(); sel.addRange(r);
+      try { doc.dispatchEvent?.(new Event("selectionchange")); } catch {}
+      return r;
+    } catch { return null; }
+  }
+
+  function stripBomMentions(ed, wanted, esc) {
+    if (!getPlainText(ed).toLowerCase().includes(`\ufeff${wanted.toLowerCase()}\ufeff`)) return false;
+    let changed = false;
+    const strip = (root) => { for (const ch of [...(root?.childNodes || [])]) { if (ch.nodeType === 3 && String(ch.nodeValue || "").toLowerCase().includes(`\ufeff${wanted.toLowerCase()}\ufeff`)) { const c = String(ch.nodeValue).replace(new RegExp(`\\s*\\ufeff${esc}\\ufeff\\s*`, "gi"), " ").trim(); if (c) ch.nodeValue = c; else ch.remove?.(); changed = true; } else if (ch.nodeType === 1) strip(ch); } };
+    strip(ed);
+    const inp = makeInputEvent("input", "deleteContentBackward", null); if (inp) ed.dispatchEvent?.(inp);
+    return changed;
+  }
+
+  function removeMentionChipDom(ed, wanted) {
+    let removed = false;
+    for (let guard = 0; guard < 6; guard++) {
+      const chip = findMentionChipNode(ed, wanted); if (!chip) break;
+      removed = true;
+      const nextSib = chip.nextSibling; chip.remove?.();
+      if (nextSib?.nodeType === 3) { const c = String(nextSib.nodeValue || "").replace(/^[\u200b-\u200d\ufeff]*\s?/, ""); if (c) nextSib.nodeValue = c; else nextSib.remove?.(); }
+      const inp = makeInputEvent("input", "deleteContentBackward", null); if (inp) ed.dispatchEvent?.(inp);
+    }
+    return removed;
+  }
+
   function removeMentionChip(ed, targetName) {
     const wanted = normalizeName(targetName);
     if (!ed || !wanted || !hasMentionChip(ed, wanted)) return { removed: false, method: "none" };
@@ -495,15 +570,87 @@ export function createEditorAdapter({ doc = globalThis.document || null, getPill
         method = "dom";
       }
     }
-    if (getPlainText(ed).toLowerCase().includes(`\ufeff${wanted.toLowerCase()}\ufeff`)) {
-      const stripBom = (root) => { for (const ch of [...(root?.childNodes || [])]) { if (ch.nodeType === 3 && String(ch.nodeValue || "").toLowerCase().includes(`\ufeff${wanted.toLowerCase()}\ufeff`)) { const c = String(ch.nodeValue).replace(new RegExp(`\\s*\\ufeff${esc}\\ufeff\\s*`, "gi"), " ").trim(); if (c) ch.nodeValue = c; else ch.remove?.(); removed = true; } else if (ch.nodeType === 1) stripBom(ch); } };
-      stripBom(ed);
-      const inp = makeInputEvent("input", "deleteContentBackward", null); if (inp) ed.dispatchEvent?.(inp);
-    }
+    if (stripBomMentions(ed, wanted, esc)) removed = true;
     const plainNow = stripZeroWidth(getPlainText(ed));
     if (plainNow.length > 0 && plainNow.trim().length === 0 && typeof doc.execCommand === "function") { try { doc.execCommand("selectAll", false); doc.execCommand("delete", false); } catch {} }
     moveCaretToEnd(ed);
     return { removed, method };
+  }
+
+  async function removeMentionChipAsync(ed, targetName, { signal, waitMs: delay = 45 } = {}) {
+    const wanted = normalizeName(targetName);
+    if (!ed || !wanted || !hasMentionChip(ed, wanted)) return { removed: false, stillPresent: false, aborted: false, method: "none", engine: detectEditorEngine(ed).engine, steps: [] };
+    if (isTextControl(ed)) { const r = removeMentionChip(ed, wanted); return { removed: r.removed, stillPresent: false, aborted: false, method: r.method, engine: ENGINE.TEXTAREA, steps: ["textarea:ok"] }; }
+    const pillEl = getPillEl(), rec = resolveEngineRecord(ed, pillEl), esc = wanted.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const isLexical = rec.engine === ENGINE.LEXICAL, steps = [];
+    const chipOnly = stripZeroWidth(getPlainText(ed)).replace(/\s/g, "").toLowerCase() === wanted.replace(/\s/g, "").toLowerCase();
+    const waitStep = async (ms) => { await waitMs(ms, signal); return Boolean(signal?.aborted); };
+    const isGone = () => !hasMentionChip(ed, wanted);
+    focus(ed);
+    if (await waitStep(16)) return { removed: false, stillPresent: true, aborted: true, method: "none", engine: rec.engine, steps };
+    for (const method of buildMethodOrder(rec, "delete")) {
+      if (signal?.aborted) return { removed: false, stillPresent: !isGone(), aborted: true, method: "none", engine: rec.engine, steps };
+      if (method === "beforeinput") {
+        const plan = chipOnly ? ["bi_range", "bi_all", "bi_cut", "bi_end", "key_bs"] : ["bi_range", "bi_end", "bi_cut", "key_bs"];
+        let ok = false;
+        for (const step of plan) {
+          const chip = findMentionChipNode(ed, wanted);
+          if (!chip) { ok = true; break; }
+          focus(ed);
+          const r = step === "bi_all" ? selectAllInEditor(ed) : selectChipRange(chip, { collapseEnd: step === "bi_end" });
+          if (await waitStep(16)) return { removed: false, stillPresent: !isGone(), aborted: true, method: "beforeinput", engine: rec.engine, steps };
+          if (step === "key_bs") {
+            const kd = makeKeyEvent("keydown", "Backspace", "Backspace", false), ku = makeKeyEvent("keyup", "Backspace", "Backspace", false);
+            if (kd) ed.dispatchEvent?.(kd); if (ku) ed.dispatchEvent?.(ku);
+          } else {
+            fireBeforeInputDelete(ed, r, step === "bi_cut" ? "deleteByCut" : "deleteContentBackward");
+          }
+          if (await waitStep(delay)) return { removed: false, stillPresent: !isGone(), aborted: true, method: "beforeinput", engine: rec.engine, steps };
+          if (isGone()) { steps.push(`${step}:ok`); ok = true; break; }
+          steps.push(`${step}:miss`);
+        }
+        recordMethodOutcome(ed, rec, "delete", "beforeinput", ok, pillEl);
+        if (ok) {
+          if (stripZeroWidth(getPlainText(ed)).length > 0 && isEmpty(ed)) { const r = selectAllInEditor(ed); fireBeforeInputDelete(ed, r, "deleteContentBackward"); await waitStep(24); }
+          moveCaretToEnd(ed);
+          return { removed: true, stillPresent: false, aborted: false, method: "beforeinput", engine: rec.engine, steps };
+        }
+      } else if (method === "execCommand" && typeof doc.execCommand === "function") {
+        let tried = false;
+        for (let guard = 0; guard < 6; guard++) {
+          const chip = findMentionChipNode(ed, wanted); if (!chip) break;
+          tried = true; focus(ed); selectChipRange(chip, { collapseEnd: false, forceSelectNode: !isLexical });
+          try { doc.execCommand("delete", false); } catch {}
+          if (await waitStep(delay)) return { removed: false, stillPresent: !isGone(), aborted: true, method: "execCommand", engine: rec.engine, steps };
+          if (isGone()) break;
+        }
+        if (tried) {
+          const ok = isGone(); steps.push(ok ? "exec:ok" : "exec:miss");
+          recordMethodOutcome(ed, rec, "delete", "execCommand", ok, pillEl);
+          if (ok) {
+            if (stripZeroWidth(getPlainText(ed)).length > 0 && isEmpty(ed)) { selectAllInEditor(ed); try { doc.execCommand("delete", false); } catch {} }
+            moveCaretToEnd(ed);
+            return { removed: true, stillPresent: false, aborted: false, method: "execCommand", engine: rec.engine, steps };
+          }
+        }
+      } else if (method === "dom") {
+        if (isLexical) { steps.push("dom:skip_lexical"); continue; }
+        const domRem = removeMentionChipDom(ed, wanted) || stripBomMentions(ed, wanted, esc);
+        if (domRem) {
+          if (await waitStep(Math.min(delay, 50))) return { removed: false, stillPresent: !isGone(), aborted: true, method: "dom", engine: rec.engine, steps };
+          const ok = isGone(); steps.push(ok ? "dom:ok" : "dom:reverted");
+          if (ok) {
+            if (stripZeroWidth(getPlainText(ed)).length > 0 && isEmpty(ed) && typeof doc.execCommand === "function") { try { doc.execCommand("selectAll", false); doc.execCommand("delete", false); } catch {} }
+            moveCaretToEnd(ed);
+            return { removed: true, stillPresent: false, aborted: false, method: "dom", engine: rec.engine, steps };
+          }
+          return { removed: false, stillPresent: true, aborted: false, method: "dom_reverted", engine: rec.engine, steps };
+        }
+      }
+    }
+    // 全部删除方式均未生效时清空临时失败记录，避免偶发失焦/拦截导致后续手动取消永久跳过 beforeinput
+    rec.failedDeleteMethods.clear();
+    return { removed: false, stillPresent: !isGone(), aborted: false, method: "none", engine: rec.engine, steps };
   }
 
   async function appendProjectTag(ed, tagLine, { signal, retryDelayMs = 50, prefixes = DEFAULT_TAG_PREFIXES } = {}) {
@@ -530,7 +677,7 @@ export function createEditorAdapter({ doc = globalThis.document || null, getPill
     recordMethodOutcome: (ed, kind, method, ok) => recordMethodOutcome(ed, resolveEngineRecord(ed, getPillEl()), kind, method, ok, getPillEl()),
     findSendButton, isSendButtonEl, getPlainText, stripZeroWidth, isEmpty, hasMentionChip, findMentionChipNode, hasTag,
     focus, moveCaretToStart, moveCaretToEnd, setCaretOffset, findEditableBlock, ensureLeadingParagraph,
-    applyInsertMethod, insertTextAndVerify, revertPrefix, removeMentionChip, appendProjectTag,
+    applyInsertMethod, insertTextAndVerify, revertPrefix, removeMentionChip, removeMentionChipAsync, appendProjectTag,
     fireInputEvent: (ed, type, inputType, data) => { const ev = makeInputEvent(type, inputType, data); if (ev) ed?.dispatchEvent?.(ev); return ev; },
     fireKeyEvent: (ed, type, key, code, shift = false) => { const ev = makeKeyEvent(type, key, code, shift); if (ev) ed?.dispatchEvent?.(ev); return ev; },
     triggerSend,

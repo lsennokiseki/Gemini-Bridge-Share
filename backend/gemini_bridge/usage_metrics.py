@@ -19,7 +19,7 @@ def estimate_tokens(text: str) -> int:
         return 0
     cjk = len(_CJK_RE.findall(text))
     other = len(text) - cjk
-    return math.ceil(cjk / 1.4 + other / 3.8)
+    return math.ceil(cjk / 1.1 + other / 3.8)
 
 
 def measure_args_payload(args: Any) -> tuple[int, int]:

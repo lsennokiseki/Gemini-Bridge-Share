@@ -1,4 +1,4 @@
-# Gemini Bridge 定制增强功能清单 (`v0.1.2-mod106`)
+# Gemini Bridge 定制增强功能清单 (`v0.1.2-mod108`)
 
 本分享包基于上游 `Sword-New-New/Gemini-Bridge` `v0.1.2`（MIT）进行深度增强，**零新增第三方 Python 依赖**，完全复用上游 `v0.1.2` 的 venv 与运行机制。
 
@@ -38,9 +38,10 @@
     - 收口全部编辑器读写、选区、异步清理与发送重放逻辑，结合三层探测与单次写入原语闭环校验，根治新版 Lexical 下 `@` 残留、项目尾巴重复或丢失；
     - 通过 P0/P1/P2 独占锁、代际中止与发送后冷却消除挂载与发送并发竞态，并以统一自动化作用域守卫取代分散旗标，彻底废除隐式拉黑（仅认显式点击「已激活」取消）；
     - 默认模型锁定升级为全会话防官方切走，支持会话级手动接管、思考等级三维缓存、限流/不可选自动暂停轻提示，并在 `dom_snapshot.json` 中输出挂载耗时瀑布流与编辑器/锁状态。
-11. **防改版加固、模型改名自愈与首页预发口令统计（`mod103`–`mod106`）**
+11. **防改版加固、模型改名自愈、Lexical 异步取消与统计校准（`mod103`–`mod108`）**
     - 加固 Lexical 芯片与 `<form>` 内多框优先探测、轮次/流式状态兼容（含 `/agent`）及嵌套模型文本空格解析；抽离统一模型匹配器，在官方模型改名时通过唯一尾部代号兜底匹配并自动自愈已保存的旧目标名，排障轨迹保留 `seenOptions` 便于排查；
-    - 统计层改为批量消费 `recentToolCalls` 配合冷启动水位线、活跃归属门禁、项目强隔离及工具/思考/折叠头节点排除（阈值 `60k / 150k`），并通过首页预发口令 + 单事务原子认领根治新会话首轮漏计与跳转竞态；`dom_snapshot.json` 新增零正文采样的 `conversationDomDiag` 诊断。
+    - 针对新版 Lexical 编辑器新增 `beforeinput` 异步删芯片阶梯与取消防回弹守卫（禁用引发状态撕裂的直接 `chip.remove()`），根治点击「已激活」后芯片滞留并反向弹回激活态的问题；
+    - 统计层改为批量消费 `recentToolCalls` 配合冷启动水位线、活跃归属门禁、项目强隔离及工具/思考/折叠头节点排除（阈值 `60k / 150k`），并通过首页预发口令 + 单事务原子认领根治新会话首轮漏计与跳转竞态；前后端同步将 CJK Token 估算除数校准为 `1.1`（基于官方 256k SentencePiece 词表实测）；`dom_snapshot.json` 新增零正文采样的 `conversationDomDiag` 诊断。
 
 ---
 
@@ -78,6 +79,8 @@
 
 ## 3. 近期版本变更日志
 
+- **`v0.1.2-mod108`（2026-12-19）**：基于官方 Gemini/Gemma 256k SentencePiece 词表实测校准前后端 Token 估算公式（`usage_metrics.py`、`overlay/features/context_meter.js`），将 CJK 除数由 `1.4` 同步调整为 `1.1`（非 CJK 保持 `3.8`），显著收敛中文技术文档与混合源码的估算偏差。
+- **`v0.1.2-mod107`（2026-12-19）**：修复新版 React + Base-UI + Lexical 页面点击「已激活」取消后芯片未被删除并立即弹回「已激活」的问题——新增引擎适配的 `beforeinput` 异步删芯片阶梯与诚实复检，禁用 Lexical 直接 `chip.remove()`，并增加 1000 ms 取消防回弹守卫与 `deactivate_diag` 诊断轨迹。
 - **`v0.1.2-mod106`（2026-12-19）**：首页预发口令治本与原子认领（`store/sessions.py`、`native_host.py`、`chat_binding.js`、`activation_fsm.js`），消除新会话首轮无口令竞态；补充 `[data-test-id="model-response"] [aria-busy="true"]` 流式检测与任务折叠头噪声排除。
 - **`v0.1.2-mod105`（2026-12-19）**：上下文统计精准化（`tool_call_metrics` 上限 `200`、新增 `recentToolCalls` 批量返回、冷启动水位线与活跃归属门禁、阈值调整为 `60k / 150k`），并在排障快照中新增脱敏 `conversationDomDiag`。
 - **`v0.1.2-mod104`（2026-12-19）**：抽离共用 `findModelOptionMatch` 统一精确/代号兜底匹配，修复模型改名后误报“限流或额度紧张”并自动自愈存储中的旧目标名；排障轨迹保留 `seenOptions` 基础类型数组。
