@@ -3,6 +3,7 @@
     Gemini Bridge 只读一键故障诊断脚本（不修改任何配置或数据库）。
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File "<项目目录>\scripts\diagnose.ps1"
+    powershell -ExecutionPolicy Bypass -File "<项目目录>\scripts\diagnose.ps1" -Snapshot -TraceTail 15
     powershell -ExecutionPolicy Bypass -File "<项目目录>\scripts\diagnose.ps1" -Hours 24 -OnlyErrors -IncludeSnapshot
 #>
 
@@ -15,10 +16,14 @@ param(
     [string]$Project = "",
     [switch]$OnlyErrors,
     [switch]$IncludeSnapshot,
+    [switch]$Snapshot,
+    [int]$TraceTail = 15,
     [switch]$Bundle,
     [switch]$Summary,
     [switch]$CheckTools
 )
+
+$TraceTail = [Math]::Max(1, [Math]::Min(50, $TraceTail))
 
 $ErrorActionPreference = "Stop"
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -65,6 +70,320 @@ $PythonExe = if (Test-Path $VenvPython) {
     (Get-Command python).Source
 } else {
     $null
+}
+
+function Show-SnapshotSummary {
+    param([bool]$IncludeMcpTrace = $false)
+    if ($IncludeMcpTrace) {
+        Write-Host "=== Gemini Bridge 快照与追踪单屏摘要 (-Snapshot) ===" -ForegroundColor Cyan
+    } else {
+        Write-Host ""
+        Write-Host "================ 6. 网页 DOM 快照摘要 (dom_snapshot.json) ================" -ForegroundColor Cyan
+    }
+    if (-not $PythonExe) {
+        Write-Host "未找到 Python 解释器，无法解析快照。" -ForegroundColor Yellow
+        return
+    }
+    $snapSummaryPy = @'
+import datetime, json, os, pathlib
+
+snap_path = pathlib.Path(os.environ.get('GB_DIAG_SNAPSHOT_PATH', ''))
+trace_path = pathlib.Path(os.environ.get('GB_DIAG_TRACE_PATH', ''))
+prev_path = pathlib.Path(os.environ.get('GB_DIAG_TRACE_PREV_PATH', ''))
+trace_tail_n = max(1, min(50, int(os.environ.get('GB_DIAG_TRACE_TAIL', '15') or '15')))
+trace_limit = max(1, int(os.environ.get('GB_DIAG_TRACE_LIMIT', '5') or '5'))
+hours = float(os.environ.get('GB_DIAG_HOURS', '0') or '0')
+proj_filter = (os.environ.get('GB_DIAG_PROJECT', '') or '').strip().lower()
+only_errors = os.environ.get('GB_DIAG_ONLY_ERRORS', '0') == '1'
+include_mcp = os.environ.get('GB_DIAG_INCLUDE_MCP_TRACE', '0') == '1'
+
+
+def short_val(v, limit=60):
+    if isinstance(v, (dict, list)):
+        s = json.dumps(v, ensure_ascii=False, separators=(',', ':'))
+    else:
+        s = str(v)
+    s = s.replace('\r', ' ').replace('\n', ' ')
+    return s if len(s) <= limit else s[:limit] + '...'
+
+
+def fmt_ts_short(raw):
+    s = str(raw or '-')
+    if 'T' in s:
+        s = s.split('T', 1)[1]
+    return s[:12]
+
+
+if not snap_path.is_file():
+    print(f'[Snapshot] 未找到 dom_snapshot.json ({snap_path})')
+else:
+    snap = None
+    try:
+        snap = json.loads(snap_path.read_text(encoding='utf-8', errors='replace'))
+        if not isinstance(snap, dict):
+            print('[Snapshot] dom_snapshot.json 顶层非对象')
+            snap = None
+    except Exception as exc:
+        print(f'[Snapshot] 解析 dom_snapshot.json 失败: {exc}')
+
+    if snap is not None:
+        meta = snap.get('meta') if isinstance(snap.get('meta'), dict) else {}
+        vp = meta.get('viewport') if isinstance(meta.get('viewport'), dict) else {}
+        vp_txt = f"{vp.get('w', vp.get('width', '-'))}x{vp.get('h', vp.get('height', '-'))}" if vp else '-'
+        print(
+            f"[Meta] capturedAt={meta.get('capturedAt', '-')} | extVer={meta.get('extensionVersion', '-')} | "
+            f"pathKind={meta.get('pathKind', '-')} | isHome={meta.get('isHome', '-')} | "
+            f"tab={meta.get('tabSessionId', '-')} | vp={vp_txt} | conn={meta.get('effectiveConnectorName', '-')}"
+        )
+        ml = meta.get('modelLock') if isinstance(meta.get('modelLock'), dict) else None
+        if ml is not None:
+            print(
+                f"[ModelLock] enabled={ml.get('enabled')} | target={ml.get('target', '-')} | "
+                f"thinking={ml.get('thinkingTarget', '-')} | chatMode={ml.get('chatModeTarget', '-')}"
+            )
+        else:
+            print('[ModelLock] modelLock: null')
+
+        comp = snap.get('composer') if isinstance(snap.get('composer'), dict) else {}
+        editors = comp.get('editors') if isinstance(comp.get('editors'), list) else []
+        primary_ed = next((e for e in editors if isinstance(e, dict) and e.get('isPrimaryDetected')), None)
+        prim_txt = f"{primary_ed.get('tag', '-')}/{primary_ed.get('role', '-')}" if primary_ed else '-'
+        eng = comp.get('detectedEngine')
+        if isinstance(eng, dict):
+            eng_txt = f"{eng.get('engine', '-')}({eng.get('confidence', '-')}, ins={eng.get('workingInsertMethod', '-')})"
+        else:
+            eng_txt = str(eng if eng is not None else '-')
+        print(
+            f"[Composer] detectedEngine={eng_txt} | pillFound={comp.get('pillFound')} "
+            f"pillExplicit={comp.get('pillExplicit')} pillTag={comp.get('pillTag', '-')} | "
+            f"editors={len(editors)} (primary={prim_txt})"
+        )
+        es = comp.get('editorStructure') if isinstance(comp.get('editorStructure'), dict) else None
+        if es:
+            inodes = es.get('inlineNodes') if isinstance(es.get('inlineNodes'), list) else []
+            hit_conn = sum(1 for n in inodes if isinstance(n, dict) and n.get('matchesConnector'))
+            hit_bom = sum(1 for n in inodes if isinstance(n, dict) and n.get('hasBom'))
+            print(
+                f"  editorStructure: tag={es.get('tag', '-')} children={es.get('childElementCount', '-')} "
+                f"textLen={es.get('textLen', '-')} hasBom={es.get('hasBom')} hasZW={es.get('hasZeroWidth')} "
+                f"hasConn={es.get('containsConnectorName')} inlineNodes={len(inodes)}(conn={hit_conn},bom={hit_bom})"
+            )
+        ps = comp.get('pillStructure') if isinstance(comp.get('pillStructure'), list) else []
+        if ps:
+            hits = [
+                f"{p.get('tag', '-')}/{p.get('role', '-')}/{short_val(p.get('safeLabel', ''), 24)}"
+                for p in ps
+                if isinstance(p, dict) and (p.get('matchesConnector') or p.get('hasBom'))
+            ][:3]
+            print(f"  pillStructure: total={len(ps)} hits={len(hits)} [{', '.join(hits)}]")
+
+        rs = snap.get('runtimeState') if isinstance(snap.get('runtimeState'), dict) else {}
+        print(
+            f"[Runtime] path={rs.get('path', '-')} | proj={rs.get('selectedProjectId', '-') or '-'} | "
+            f"draft={rs.get('connectorDraftActive')} | lockPend={rs.get('modelLockPending')} | "
+            f"autoAtt={rs.get('autoActivateAttempted')} | comp={rs.get('isEditorComposing')} | "
+            f"inputAge={rs.get('lastEditorInputAgeMs', '-')}ms | drawer={rs.get('drawerOpen')} | "
+            f"approvals={rs.get('activeApprovalsCount', 0)}"
+        )
+        cl = rs.get('composerLock') if isinstance(rs.get('composerLock'), dict) else (
+            snap.get('composerLock') if isinstance(snap.get('composerLock'), dict) else None
+        )
+        if cl:
+            print(
+                f"[ComposerLock] locked={cl.get('locked')} | holder={cl.get('holder', '-')} | "
+                f"epoch={cl.get('epoch', '-')} | heldMs={cl.get('heldMs', '-')} | "
+                f"cooldown={cl.get('cooldownActive')} | lastPreempt={cl.get('lastPreemptReason', '-')}"
+            )
+
+        fsm = snap.get('fsmSnapshot') if isinstance(snap.get('fsmSnapshot'), dict) else None
+        if fsm:
+            print(
+                f"[FSM] state={fsm.get('state', '-')} | runAtt={fsm.get('runAttempt', '-')} | "
+                f"deferAtt={fsm.get('deferAttempt', '-')} | pendNext={fsm.get('pendingNextTurn')}"
+            )
+            trans = fsm.get('transitions') if isinstance(fsm.get('transitions'), list) else []
+            for tr in trans[-5:]:
+                if not isinstance(tr, dict):
+                    continue
+                print(
+                    f"  [{fmt_ts_short(tr.get('ts'))}] {tr.get('from', '-')}->{tr.get('to', '-')} "
+                    f"({tr.get('event', '-')}/{tr.get('reason', '-')} {tr.get('path', '-')})"
+                )
+        lad = snap.get('lastActivateDiag') if isinstance(snap.get('lastActivateDiag'), dict) else None
+        if lad:
+            print(
+                f"[LastActivate] status={lad.get('status', '-')} | matched={lad.get('matchedName', '-')} | "
+                f"menuCnt={lad.get('menuCount', '-')} closed={lad.get('menuClosed')} | "
+                f"openMs={lad.get('menuOpenMs', '-')} chipMs={lad.get('chipConfirmMs', '-')} "
+                f"hasNameAfter={lad.get('hasNameAfter')}"
+            )
+        wfs = snap.get('activationWaterfalls') if isinstance(snap.get('activationWaterfalls'), list) else []
+        if wfs:
+            print(f"[Waterfalls] recent {min(3, len(wfs))}/{len(wfs)}:")
+            for wf in wfs[-3:]:
+                if not isinstance(wf, dict):
+                    continue
+                gw = wf.get('gateWait') if isinstance(wf.get('gateWait'), dict) else {}
+                cn = wf.get('connector') if isinstance(wf.get('connector'), dict) else {}
+                print(
+                    f"  cycle={wf.get('cycleId', '-')} trig={wf.get('trigger', '-')} out={wf.get('outcome', '-')} "
+                    f"total={wf.get('totalMs', '-')}ms gate={gw.get('ms', '-')}ms "
+                    f"conn={cn.get('status', '-')}/{cn.get('totalMs', '-')}ms"
+                )
+
+        f_snaps = snap.get('featureSnapshots') if isinstance(snap.get('featureSnapshots'), dict) else {}
+        cm = f_snaps.get('context_meter') if isinstance(f_snaps.get('context_meter'), dict) else None
+        if cm:
+            bk = cm.get('breakdown') if isinstance(cm.get('breakdown'), dict) else {}
+            u_tok = cm.get('userTokens', bk.get('user', '-'))
+            m_tok = cm.get('modelTokens', bk.get('model', '-'))
+            mcp_tok = cm.get('mcpTokens', bk.get('mcp', '-'))
+            att_tok = cm.get('attachmentTokens', bk.get('attachments', '-'))
+            print(
+                f"[ContextMeter] level={cm.get('level', '-')} | total={cm.get('totalTokens', '-')} "
+                f"(u={u_tok} m={m_tok} mcp={mcp_tok} att={att_tok}) | "
+                f"hasMcp={cm.get('hasSessionMcp')} tier={cm.get('selectorTier', '-')} | "
+                f"turns={cm.get('turnCountToday', '-')}/{cm.get('turnCount24h', '-')}"
+            )
+
+        consent_diag = meta.get('consentDiag') or snap.get('consentDiag')
+        if isinstance(consent_diag, dict):
+            print(
+                f"[ConsentDiag] skip={consent_diag.get('skipWebConsent')} paused={consent_diag.get('paused')} "
+                f"turnAge={consent_diag.get('turnSendAgeMs')} homeAge={consent_diag.get('pendingHomeSendAgeMs')} "
+                f"homeMatched={consent_diag.get('recentHomeRedirectMatched')} "
+                f"detected={consent_diag.get('detectedConsentCount')} hijacked={consent_diag.get('hijackedDomCount')}"
+            )
+        cards = snap.get('consentCards') if isinstance(snap.get('consentCards'), list) else []
+        print(f"[ConsentCards] {len(cards)} 张")
+        for idx, c in enumerate(cards[:5]):
+            if not isinstance(c, dict):
+                continue
+            btns = c.get('buttons') if isinstance(c.get('buttons'), list) else []
+            btn_summary = ', '.join(
+                f"{b.get('text') or b.get('ariaLabel') or b.get('label') or '?'}(disabled={bool(b.get('disabled'))})"
+                for b in btns[:4] if isinstance(b, dict)
+            )
+            print(f"  [{idx + 1}] tag={c.get('tag', '-')} hijacked={c.get('hijackedAttr', '-')} btns={len(btns)} [{btn_summary}]")
+
+        cdom = snap.get('conversationDomDiag') if isinstance(snap.get('conversationDomDiag'), dict) else None
+        if cdom:
+            sc = cdom.get('selectorCounts') if isinstance(cdom.get('selectorCounts'), dict) else {}
+            nz = [f"{k}={v}" for k, v in sc.items() if isinstance(v, (int, float)) and v > 0]
+            mc = cdom.get('mainContainer') if isinstance(cdom.get('mainContainer'), dict) else {}
+            mc_txt = f"{mc.get('tag', '-')}.{mc.get('className', mc.get('cls', '-'))} children={mc.get('childCount', '-')}" if mc else '-'
+            tps = cdom.get('toolAndProgressSkeleton')
+            tps_cnt = len(tps) if isinstance(tps, list) else (tps if tps is not None else 0)
+            tp = cdom.get('turnParents')
+            tp_cnt = len(tp) if isinstance(tp, list) else (tp if tp is not None else 0)
+            cet = cdom.get('customElementTags') if isinstance(cdom.get('customElementTags'), list) else []
+            cet_top = [
+                f"{x.get('value', x.get('tag', '?'))}({x.get('count', '?')})" if isinstance(x, dict) else short_val(x, 28)
+                for x in cet[:5]
+            ]
+            print(f"[ConvDom] nonZeroSelectors: {', '.join(nz) if nz else 'none'}")
+            print(f"  main={mc_txt} | toolProgSkel={tps_cnt} | turnParents={tp_cnt} | customTags={', '.join(cet_top) if cet_top else '-'}")
+
+        trace_tail = snap.get('webTraceTail') if isinstance(snap.get('webTraceTail'), list) else []
+        print(f"[WebTraceTail] 最近 {min(trace_tail_n, len(trace_tail))}/{len(trace_tail)} 条:")
+        for item in trace_tail[-trace_tail_n:]:
+            if not isinstance(item, dict):
+                continue
+            extras = []
+            for k, v in item.items():
+                if k in ('ts', 'tab', 'ev', 'path', 'project'):
+                    continue
+                extras.append(f"{k}={short_val(v, 60)}")
+            extra_txt = (' ' + ' '.join(extras[:6])) if extras else ''
+            print(f"  [{fmt_ts_short(item.get('ts'))}] {item.get('tab', '-')} {item.get('ev', '-')} {item.get('path', '-')}{extra_txt}")
+
+if include_mcp:
+    now_dt = datetime.datetime.now().astimezone()
+    local_tz = now_dt.tzinfo
+
+    def parse_ts(raw):
+        if not raw:
+            return None
+        s = str(raw).strip()
+        if s.endswith('Z'):
+            s = s[:-1] + '+00:00'
+        try:
+            dt = datetime.datetime.fromisoformat(s)
+        except Exception:
+            return None
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=local_tz)
+
+    def brief_reason(entry):
+        err = entry.get('error')
+        if err:
+            if isinstance(err, dict):
+                msg = err.get('message') or err.get('error') or err.get('stderr_tail') or json.dumps(err, ensure_ascii=False)
+            else:
+                msg = str(err)
+            return short_val(msg, 100)
+        rs = entry.get('result_summary')
+        if isinstance(rs, dict):
+            return short_val(rs.get('stderr_tail') or rs.get('stdout_tail') or rs, 100)
+        if rs:
+            return short_val(rs, 100)
+        return '-'
+
+    items, seen = [], set()
+    for p in (prev_path, trace_path):
+        if p and p.is_file():
+            for raw in p.read_text(encoding='utf-8', errors='replace').splitlines():
+                if not raw.strip() or raw in seen:
+                    continue
+                seen.add(raw)
+                try:
+                    obj = json.loads(raw)
+                    if isinstance(obj, dict):
+                        items.append(obj)
+                except Exception:
+                    pass
+
+    filtered = []
+    for x in items:
+        if hours > 0:
+            dt = parse_ts(x.get('ts'))
+            if dt is None or (now_dt - dt).total_seconds() > hours * 3600.0:
+                continue
+        if proj_filter and str(x.get('project') or '').lower() != proj_filter:
+            continue
+        filtered.append(x)
+
+    counts = {}
+    for x in filtered:
+        st = str(x.get('status') or 'unknown')
+        counts[st] = counts.get(st, 0) + 1
+    errs = [x for x in filtered if x.get('status') != 'succeeded']
+    dist = ', '.join(f"{k}={v}" for k, v in sorted(counts.items())) or 'none'
+    print(f"[McpTrace] matched={len(filtered)} | errors={len(errs)} | status=({dist})")
+    shown = errs[-trace_limit:] if (errs or only_errors) else filtered[-trace_limit:]
+    label = 'errors' if (errs or only_errors) else 'recent'
+    if not shown:
+        print(f"  ({label}: none)")
+    else:
+        for x in shown:
+            cid_tail = (str(x.get('cid') or '')[-6:]) or '-'
+            reason = brief_reason(x) if x.get('status') != 'succeeded' else '-'
+            reason_part = f" -> {reason}" if reason != '-' else ''
+            print(
+                f"  [{fmt_ts_short(x.get('ts'))}] ..{cid_tail} {x.get('tool', '-')} "
+                f"({x.get('project', '-') or '-'}, {x.get('status', '-')}, {x.get('duration_ms', '-')}ms){reason_part}"
+            )
+'@
+    Invoke-DiagPython -PythonExe $PythonExe -ScriptText $snapSummaryPy -EnvVars @{
+        GB_DIAG_SNAPSHOT_PATH = $SnapshotPath
+        GB_DIAG_TRACE_PATH = $TracePath
+        GB_DIAG_TRACE_PREV_PATH = $TracePrevPath
+        GB_DIAG_TRACE_TAIL = $TraceTail
+        GB_DIAG_TRACE_LIMIT = $TraceLimit
+        GB_DIAG_HOURS = $Hours
+        GB_DIAG_PROJECT = $Project
+        GB_DIAG_ONLY_ERRORS = $(if ($OnlyErrors) { "1" } else { "0" })
+        GB_DIAG_INCLUDE_MCP_TRACE = $(if ($IncludeMcpTrace) { "1" } else { "0" })
+    }
 }
 
 if ($Summary) {
@@ -164,11 +483,23 @@ else:
             GB_DIAG_APPDATA_ROOT = $AppDataRoot
         }
     }
+    if ($Snapshot) {
+        Write-Host ""
+        Show-SnapshotSummary -IncludeMcpTrace $true
+    }
     if (-not $Bundle) {
         exit 0
     }
 }
 
+if ((-not $Summary) -and $Snapshot) {
+    Show-SnapshotSummary -IncludeMcpTrace $true
+    if (-not $Bundle) {
+        exit 0
+    }
+}
+
+if (-not $Snapshot) {
 Write-Host "================ 1. 服务、自启与隧道状态 ================" -ForegroundColor Cyan
 if (Test-Path $AutostartScript) {
     & $AutostartScript -Action Status
@@ -570,65 +901,8 @@ if (-not $hasTunnelLog) {
 }
 
 if ($IncludeSnapshot) {
-    Write-Host ""
-    Write-Host "================ 6. 网页 DOM 快照摘要 (dom_snapshot.json) ================" -ForegroundColor Cyan
-    if ((Test-Path $SnapshotPath) -and $PythonExe) {
-        $snapPy = @'
-import json, os, pathlib
-
-p = pathlib.Path(os.environ.get('GB_DIAG_SNAPSHOT_PATH', ''))
-try:
-    snap = json.loads(p.read_text(encoding='utf-8', errors='replace'))
-except Exception as exc:
-    print(f'解析 dom_snapshot.json 失败: {exc}')
-    raise SystemExit(0)
-
-meta = snap.get('meta') or {}
-print(
-    f"capturedAt={meta.get('capturedAt', '-')} | extVer={meta.get('extensionVersion', '-')} | "
-    f"pathKind={meta.get('pathKind', '-')} | tabSessionId={meta.get('tabSessionId', '-')}"
-)
-
-consent_diag = meta.get('consentDiag') or snap.get('consentDiag')
-if isinstance(consent_diag, dict):
-    print(
-        f"consentDiag: skip={consent_diag.get('skipWebConsent')} paused={consent_diag.get('paused')} "
-        f"turnAge={consent_diag.get('turnSendAgeMs')} homeAge={consent_diag.get('pendingHomeSendAgeMs')} "
-        f"homeMatched={consent_diag.get('recentHomeRedirectMatched')} "
-        f"detected={consent_diag.get('detectedConsentCount')} hijacked={consent_diag.get('hijackedDomCount')}"
-    )
-
-cards = snap.get('consentCards') or []
-print(f'consentCards: {len(cards)} 张')
-for idx, c in enumerate(cards[:5]):
-    if not isinstance(c, dict):
-        continue
-    btns = c.get('buttons') or []
-    btn_summary = ', '.join(
-        f"{b.get('text') or b.get('ariaLabel') or b.get('label') or '?'}(disabled={bool(b.get('disabled'))})"
-        for b in btns[:4] if isinstance(b, dict)
-    )
-    print(f"  [{idx + 1}] tag={c.get('tag', '-')} hijacked={c.get('hijackedAttr', '-')} btns={len(btns)} [{btn_summary}]")
-
-trace_tail = snap.get('webTraceTail') or []
-print(f'webTraceTail (最近 {min(10, len(trace_tail))}/{len(trace_tail)} 条):')
-for item in trace_tail[-10:]:
-    if not isinstance(item, dict):
-        continue
-    extras = []
-    for k, v in item.items():
-        if k in ('ts', 'tab', 'ev', 'path', 'project'):
-            continue
-        extras.append(f'{k}={v}')
-    extra_txt = (' ' + ' '.join(extras[:5])) if extras else ''
-    print(f"  [{item.get('ts', '-')}] {item.get('tab', '-')} {item.get('ev', '-')} {item.get('path', '-')}{extra_txt}")
-'@
-        Invoke-DiagPython -PythonExe $PythonExe -ScriptText $snapPy -EnvVars @{
-            GB_DIAG_SNAPSHOT_PATH = $SnapshotPath
-        }
-    } else {
-        Write-Host "未找到 dom_snapshot.json（$SnapshotPath）" -ForegroundColor Yellow
-    }
+    Show-SnapshotSummary -IncludeMcpTrace $false
+}
 }
 
 if ($Bundle) {

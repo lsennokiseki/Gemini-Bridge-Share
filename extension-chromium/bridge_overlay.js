@@ -388,7 +388,7 @@ export function mountGeminiBridgeOverlay({
     } else if (isHomeUrlPath(curPath)) {
       const homePid = chatBinding.getHomeProjectId();
       state.selectedProjectId =
-        homePid && validIds.has(homePid) && (!chatBinding.isProjectHidden?.(homePid) || visibleProjects.length === 0)
+        homePid && validIds.has(homePid)
           ? homePid
           : fallbackProject.id;
     } else {
@@ -399,7 +399,7 @@ export function mountGeminiBridgeOverlay({
       } else {
         const homePid = chatBinding.getHomeProjectId();
         state.selectedProjectId =
-          homePid && validIds.has(homePid) && (!chatBinding.isProjectHidden?.(homePid) || visibleProjects.length === 0)
+          homePid && validIds.has(homePid)
             ? homePid
             : fallbackProject.id;
       }

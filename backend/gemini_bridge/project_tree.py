@@ -17,6 +17,83 @@ from .project_registry import git
 from .platform_files import pin_parents, open_read, validate_windows_path
 
 
+MAX_TEXT_FILE_BYTES = 4 * 1024 * 1024
+
+TEXT_SKIP_BINARY_EXTS: frozenset[str] = frozenset({
+    # 图片（严格不含 .svg）
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".tif", ".tiff",
+    ".psd", ".heic", ".heif", ".avif", ".raw", ".cr2", ".nef",
+    # 音视频（严格不含 .ts）
+    ".mp3", ".mp4", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".wma",
+    ".avi", ".mov", ".mkv", ".webm", ".wmv", ".flv", ".m4v",
+    # 压缩与归档
+    ".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".cab", ".iso", ".dmg",
+    # 数据库与二进制索引/镜像
+    ".db", ".sqlite", ".sqlite3", ".db-shm", ".db-wal", ".sqlite3-shm", ".sqlite3-wal",
+    ".mdb", ".accdb", ".pack", ".idx",
+    # 富文档与字体
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".epub",
+    ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    # 可执行、动态库与编译产物
+    ".exe", ".dll", ".so", ".dylib", ".pyd", ".pyc", ".pyo",
+    ".class", ".jar", ".war", ".o", ".obj", ".lib", ".a", ".wasm", ".node",
+    # 原始二进制与模型权重
+    ".bin", ".dat", ".pt", ".pth", ".onnx", ".safetensors", ".gguf", ".ckpt",
+})
+
+_EXPLICIT_EXT_RE = re.compile(r"(\.[a-z0-9][a-z0-9_-]*)$")
+
+
+def _extract_bypass_exts(glob_pattern: str) -> frozenset[str]:
+    """Return lower-case extensions explicitly requested by glob (e.g. '*.bin', 'a/foo.dat')."""
+    base = glob_pattern.rsplit("/", 1)[-1].casefold()
+    m = _EXPLICIT_EXT_RE.search(base)
+    if not m:
+        return frozenset()
+    ext = m.group(1)
+    if ext in TEXT_SKIP_BINARY_EXTS:
+        return frozenset({ext})
+    return frozenset()
+
+
+def _is_skipped_binary_ext(rel_casefolded: str, *, single_file: bool, bypass_exts: frozenset[str]) -> bool:
+    if single_file:
+        return False
+    _, ext = os.path.splitext(rel_casefolded)
+    return bool(ext and ext in TEXT_SKIP_BINARY_EXTS and ext not in bypass_exts)
+
+
+def _build_bytes_prefilter(query: str, case_sensitive: bool):
+    """Return a callable (data: bytes) -> bool, or None when UTF-8 text pre-check is required."""
+    if case_sensitive:
+        needle_bytes = query.encode("utf-8")
+        return lambda data: needle_bytes in data
+    if query.lower() == query.upper() == query.casefold():
+        needle_bytes = query.encode("utf-8")
+        return lambda data: needle_bytes in data
+    # Any string whose non-ASCII chars are all case-invariant (pure ASCII or CJK+ASCII mix):
+    # re.IGNORECASE on bytes only folds ASCII A-Z/a-z and matches >=0x80 bytes literally.
+    if all(ch.isascii() or (ch.lower() == ch.upper() == ch.casefold()) for ch in query):
+        parts = [
+            re.escape(ch.encode("ascii")) if ch.isascii() else re.escape(ch.encode("utf-8"))
+            for ch in query
+        ]
+        bytes_pattern = re.compile(b"".join(parts), re.IGNORECASE)
+        return lambda data: bytes_pattern.search(data) is not None
+    # Non-ASCII case-sensitive letters (e.g. Ü/ü, ß, Cyrillic, Greek): fallback to decoded search.
+    return None
+
+
+def _has_git_marker(checkout: Path) -> bool:
+    for parent in (checkout, *checkout.parents):
+        try:
+            if (parent / ".git").exists():
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def checked_path(projects, checkout, value):
     if os.name == "nt":
         validate_windows_path(value)
@@ -117,7 +194,7 @@ def files_under(projects, checkout, folder, ignored=False):
         return
     if not folder.is_dir():
         raise ValueError("Search scope must be an existing file or directory.")
-    if not ignored:
+    if not ignored and _has_git_marker(checkout):
         rel = folder.relative_to(checkout).as_posix()
         try:
             entries = git(checkout, "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--",
@@ -137,43 +214,80 @@ def files_under(projects, checkout, folder, ignored=False):
 def search(projects, project, worktree, mode, query, under, glob, case_sensitive, include_ignored, offset, limit):
     _, _, checkout = projects.select(project, worktree)
     folder = checked_path(projects, checkout, under)
+    single_file = folder.is_file()
     needle = query if case_sensitive else query.casefold()
     filt = glob if case_sensitive else glob.casefold()
     pattern = re.compile(re.escape(query), 0 if case_sensitive else re.IGNORECASE)
+    bypass_exts = _extract_bypass_exts(glob) if mode == "text" else frozenset()
+    bytes_prefilter = _build_bytes_prefilter(query, case_sensitive) if mode == "text" else None
     skipped = 0
+
     def hits():
         nonlocal skipped
         for raw in files_under(projects, checkout, folder, include_ignored):
             rel = raw.relative_to(checkout).as_posix()
             name = rel if case_sensitive else rel.casefold()
-            if not (fnmatch.fnmatchcase(name, filt) or fnmatch.fnmatchcase(name.rsplit("/",1)[-1], filt)):
+            if not (fnmatch.fnmatchcase(name, filt) or fnmatch.fnmatchcase(name.rsplit("/", 1)[-1], filt)):
                 continue
-            if mode == "name" and not (needle in name or fnmatch.fnmatchcase(name, needle)
-                    or fnmatch.fnmatchcase(name.rsplit("/",1)[-1], needle)):
+            if mode == "name":
+                if not (
+                    needle in name
+                    or fnmatch.fnmatchcase(name, needle)
+                    or fnmatch.fnmatchcase(name.rsplit("/", 1)[-1], needle)
+                ):
+                    continue
+                try:
+                    path = checked_path(projects, checkout, raw)
+                    if not path.is_file():
+                        continue
+                except OSError:
+                    skipped += 1
+                    continue
+                yield {"path": rel}
+                continue
+
+            # mode == "text"
+            rel_lower = rel.casefold() if case_sensitive else name
+            if _is_skipped_binary_ext(rel_lower, single_file=single_file, bypass_exts=bypass_exts):
+                skipped += 1
                 continue
             try:
                 path = checked_path(projects, checkout, raw)
-                if not path.is_file():
+                st = path.lstat()
+                if not stat.S_ISREG(st.st_mode):
                     continue
-                if mode == "name":
-                    yield {"path": rel}
+                if st.st_size > MAX_TEXT_FILE_BYTES:
+                    skipped += 1
                     continue
                 with regular_at(checkout, path) as (stream, _):
-                    if os.fstat(stream.fileno()).st_size > 4*1024*1024:
+                    if os.fstat(stream.fileno()).st_size > MAX_TEXT_FILE_BYTES:
                         skipped += 1
                         continue
                     head = stream.read(8192)
                     if b"\x00" in head:
                         skipped += 1
                         continue
-                    data = head + stream.read(4*1024*1024 + 1 - len(head))
-                if len(data) > 4*1024*1024:
+                    data = head + stream.read(MAX_TEXT_FILE_BYTES + 1 - len(head))
+                if len(data) > MAX_TEXT_FILE_BYTES:
                     skipped += 1
                     continue
-                for line_no, line in enumerate(data.decode("utf-8").splitlines(), 1):
+                if bytes_prefilter is not None:
+                    if not bytes_prefilter(data):
+                        continue
+                    text = data.decode("utf-8")
+                else:
+                    text = data.decode("utf-8")
+                    if not pattern.search(text):
+                        continue
+                for line_no, line in enumerate(text.splitlines(), 1):
                     if hit := pattern.search(line):
-                        left = max(0, hit.start()-70)
-                        yield {"path": rel, "line": line_no, "column": hit.start()+1, "excerpt": line[left:left+220]}
+                        left = max(0, hit.start() - 70)
+                        yield {
+                            "path": rel,
+                            "line": line_no,
+                            "column": hit.start() + 1,
+                            "excerpt": line[left : left + 220],
+                        }
             except (OSError, UnicodeDecodeError):
                 skipped += 1
     matches = []

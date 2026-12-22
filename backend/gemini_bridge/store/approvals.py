@@ -110,7 +110,11 @@ class ApprovalsMixin:
             ):
                 raise Problem("already_decided", "审批已处理或过期。")
             if decision in ("allow_all", "allow_similar"):
-                self.allow_all(db, row, instance, decision)
+                snap = json.loads(row["snapshot"]) if row["snapshot"] else None
+                if isinstance(snap, dict) and snap.get("escalated") == "concurrent_mutation":
+                    db.execute("UPDATE approvals SET status='approved' WHERE id=?", (aid,))
+                else:
+                    self.allow_all(db, row, instance, decision)
             elif state == "approved":
                 db.execute("UPDATE approvals SET status=? WHERE id=?", (state, aid))
             else:

@@ -307,12 +307,14 @@ class ApprovalWorkerMixin:
                 snapshot = json.loads(latest["snapshot"])
                 # Legacy rows stored only the file fingerprint and support single approval.
                 expected_mode = "ask"
+                expected_impact = row["impact"]
                 sess_snap = None
                 decision = None
                 if isinstance(snapshot, dict):
                     decision = snapshot.get("decision")
-                    if decision in ("allow_all", "allow_similar"):
+                    if decision in ("allow_all", "allow_similar") or snapshot.get("escalated") == "concurrent_mutation":
                         expected_mode = "allow"
+                    expected_impact = snapshot.get("base_impact", row["impact"])
                     expected_permissions = tuple(snapshot["permissions"])
                     expected_signature = snapshot["signature"]
                     sess_snap = snapshot.get("session")
@@ -341,13 +343,17 @@ class ApprovalWorkerMixin:
                     or rev != latest["revision"]
                     or scope.targets != json.loads(row["targets"])
                     or signature != expected_signature
-                    or scope.impact != row["impact"]
+                    or scope.impact != expected_impact
                 ):
                     self.store.finish(db, row, "stale", "目标或权限已变化，须重新请求。")
                     return
                 db.execute("UPDATE approvals SET status='running' WHERE id=?", (aid,))
             self.identity(cid)
-            result = await self.execute(cid, name, args, scope, rev, signature, aid, session=cur_sess)
+            lease, _ = await self.concurrency.acquire(cid, name, scope, "allow", cur_sess, force=True)
+            try:
+                result = await self.execute(cid, name, args, scope, rev, signature, aid, session=cur_sess)
+            finally:
+                self.concurrency.release(lease)
         except Exception as exc:
             with self.store.tx() as db:
                 state = db.execute("SELECT status FROM approvals WHERE id=?", (aid,)).fetchone()[0]

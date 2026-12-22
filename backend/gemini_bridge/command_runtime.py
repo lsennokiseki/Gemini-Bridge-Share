@@ -61,6 +61,34 @@ class CommandResult(BaseModel):
     hint: str | None = None
 
 
+def _slice_stream(
+    buf: bytearray,
+    total: int,
+    sent: int,
+    tail_bytes: int,
+    *,
+    incremental: bool,
+) -> tuple[bytes, int, int]:
+    """Return (chunk_bytes, omitted_bytes, new_sent) for stdout/stderr delivery."""
+    eff_total = max(total, len(buf))
+    if not incremental:
+        chunk = bytes(buf[-tail_bytes:])
+        return chunk, 0, eff_total
+    unread = max(0, eff_total - sent)
+    if unread == 0:
+        return b"", 0, eff_total
+    take = min(unread, len(buf), tail_bytes)
+    omitted = max(0, unread - take)
+    return bytes(buf[-take:]) if take > 0 else b"", omitted, eff_total
+
+
+def _prepend_omitted_notice(text: str, omitted: int) -> str:
+    if omitted <= 0:
+        return text
+    notice = f"...[omitted {omitted} bytes of earlier new output; pass incremental=false for full tail]..."
+    return f"{notice}\n{text}" if text else notice
+
+
 @dataclass
 class Job:
     id: str
@@ -77,6 +105,11 @@ class Job:
     windows_job: object | None = None
     command_preview: str = ""
     state_dir: Path | None = None
+    stdout_total: int = 0
+    stderr_total: int = 0
+    stdout_sent: int = 0
+    stderr_sent: int = 0
+    compact_reported_state: tuple[int, int, str] | None = None
 
     def status_fields(self):
         state = "running"
@@ -86,12 +119,43 @@ class Job:
         elapsed = round((self.finished or time.monotonic()) - self.started, 3)
         return state, exit_code, elapsed
 
-    def result(self, tail_bytes: int = 8000, *, compact: bool = False) -> CommandResult:
+    def result(
+        self,
+        tail_bytes: int = 8000,
+        *,
+        compact: bool = False,
+        incremental: bool = False,
+    ) -> CommandResult:
         state, exit_code, elapsed = self.status_fields()
+        eff_out_total = max(self.stdout_total, len(self.stdout))
+        eff_err_total = max(self.stderr_total, len(self.stderr))
         if compact:
-            raw_out = self.stdout.decode("utf-8", "replace")
-            raw_err = self.stderr.decode("utf-8", "replace")
-            hint = (infer_exec_failure_hint(exit_code, raw_out, raw_err) or None) if exit_code not in (None, 0) else None
+            cur_sig = (eff_out_total, eff_err_total, state)
+            if incremental and self.compact_reported_state == cur_sig:
+                return CommandResult(
+                    job_id=self.id, project=self.project, cwd=str(self.cwd), state=state,
+                    exit_code=exit_code, stdout_tail="", stderr_tail="",
+                    elapsed_seconds=elapsed, compacted=False, hint=None,
+                )
+            if not incremental or self.done.is_set():
+                raw_out = self.stdout.decode("utf-8", "replace")
+                raw_err = self.stderr.decode("utf-8", "replace")
+                out_omit = err_omit = 0
+                new_out_sent, new_err_sent = eff_out_total, eff_err_total
+                hint = (infer_exec_failure_hint(exit_code, raw_out, raw_err) or None) if exit_code not in (None, 0) else None
+            else:
+                out_bytes, out_omit, new_out_sent = _slice_stream(
+                    self.stdout, self.stdout_total, self.stdout_sent, tail_bytes, incremental=True,
+                )
+                err_bytes, err_omit, new_err_sent = _slice_stream(
+                    self.stderr, self.stderr_total, self.stderr_sent, tail_bytes, incremental=True,
+                )
+                raw_out = out_bytes.decode("utf-8", "replace")
+                raw_err = err_bytes.decode("utf-8", "replace")
+                hint = None
+            self.stdout_sent = new_out_sent
+            self.stderr_sent = new_err_sent
+            self.compact_reported_state = cur_sig
             red_out = redact_text(raw_out, state_dir=self.state_dir, mode="runtime")
             red_err = redact_text(raw_err, state_dir=self.state_dir, mode="runtime")
             eff_code = exit_code if exit_code is not None else 0
@@ -102,22 +166,41 @@ class Job:
                 return CommandResult(
                     job_id=self.id, project=self.project, cwd=str(self.cwd), state=state,
                     exit_code=exit_code,
-                    stdout_tail=str(comp["summary"]), stderr_tail="",
+                    stdout_tail=_prepend_omitted_notice(str(comp["summary"]), out_omit + err_omit),
+                    stderr_tail="",
                     elapsed_seconds=elapsed, compacted=True, hint=hint,
                 )
-            out = safe_trim_tail(clean_terminal_output(red_out), tail_bytes)
-            err = safe_trim_tail(clean_terminal_output(red_err), tail_bytes)
+            out = _prepend_omitted_notice(safe_trim_tail(clean_terminal_output(red_out), tail_bytes), out_omit)
+            err = _prepend_omitted_notice(safe_trim_tail(clean_terminal_output(red_err), tail_bytes), err_omit)
             return CommandResult(
                 job_id=self.id, project=self.project, cwd=str(self.cwd), state=state,
                 exit_code=exit_code,
                 stdout_tail=out, stderr_tail=err,
                 elapsed_seconds=elapsed, compacted=False, hint=hint,
             )
-        raw_out = self.stdout[-tail_bytes:].decode("utf-8", "replace")
-        raw_err = self.stderr[-tail_bytes:].decode("utf-8", "replace")
+        out_bytes, out_omit, new_out_sent = _slice_stream(
+            self.stdout, self.stdout_total, self.stdout_sent, tail_bytes, incremental=incremental,
+        )
+        err_bytes, err_omit, new_err_sent = _slice_stream(
+            self.stderr, self.stderr_total, self.stderr_sent, tail_bytes, incremental=incremental,
+        )
+        self.stdout_sent = new_out_sent
+        self.stderr_sent = new_err_sent
+        if incremental and out_bytes == b"" and err_bytes == b"":
+            return CommandResult(
+                job_id=self.id, project=self.project, cwd=str(self.cwd), state=state,
+                exit_code=exit_code, stdout_tail="", stderr_tail="",
+                elapsed_seconds=elapsed, compacted=False, hint=None,
+            )
+        raw_out = out_bytes.decode("utf-8", "replace")
+        raw_err = err_bytes.decode("utf-8", "replace")
         hint = (infer_exec_failure_hint(exit_code, raw_out, raw_err) or None) if exit_code not in (None, 0) else None
-        out = clean_terminal_output(redact_text(raw_out, state_dir=self.state_dir, mode="runtime"))
-        err = clean_terminal_output(redact_text(raw_err, state_dir=self.state_dir, mode="runtime"))
+        out = _prepend_omitted_notice(
+            clean_terminal_output(redact_text(raw_out, state_dir=self.state_dir, mode="runtime")), out_omit,
+        )
+        err = _prepend_omitted_notice(
+            clean_terminal_output(redact_text(raw_err, state_dir=self.state_dir, mode="runtime")), err_omit,
+        )
         return CommandResult(
             job_id=self.id, project=self.project, cwd=str(self.cwd), state=state,
             exit_code=exit_code,
@@ -149,6 +232,7 @@ class CommandJobs:
             try:
                 env = {key: os.environ[key] for key in (
                     "HOME", "PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR",
+                    "GITHUB_TOKEN", "GH_TOKEN",
                 ) if key in os.environ}
                 argv = ["/bin/sh", "-c", command]
                 options = {"start_new_session": True}
@@ -156,7 +240,9 @@ class CommandJobs:
                 if os.name == "nt":
                     from . import windows_jobs
                     handle, argv = windows_jobs.powershell_job(command)
-                    options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+                    options = {
+                        "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    }
                     env = windows_jobs.environment()
                 # Register the spawned process even if cancellation arrives during startup.
                 with anyio.CancelScope(shield=True):
@@ -180,7 +266,7 @@ class CommandJobs:
                     asyncio.create_task(self.watch(job))
                     if bind_job:
                         try:
-                            bind_job(lambda: self.stop(job, "interrupted"), lambda: job.result(1).state)
+                            bind_job(lambda: self.stop(job, "interrupted"), lambda: job.status_fields()[0])
                         except Exception:
                             await self.stop(job)
                             raise
@@ -198,12 +284,16 @@ class CommandJobs:
             raise
 
     async def watch(self, job):
-        async def capture(stream, buffer):
+        async def capture(stream, buffer, total_attr: str):
             while chunk := await stream.read(8192):
                 buffer.extend(chunk)
+                setattr(job, total_attr, getattr(job, total_attr) + len(chunk))
                 del buffer[:-LOG_LIMIT]
 
-        drains = asyncio.gather(capture(job.proc.stdout, job.stdout), capture(job.proc.stderr, job.stderr))
+        drains = asyncio.gather(
+            capture(job.proc.stdout, job.stdout, "stdout_total"),
+            capture(job.proc.stderr, job.stderr, "stderr_total"),
+        )
         try:
             while job.proc.returncode is None:
                 await asyncio.sleep(.05)
@@ -232,7 +322,9 @@ class CommandJobs:
             if job.windows_job is None:
                 raise
             job.stop_reason = "failed"
-            job.stderr.extend(str(exc).encode("utf-8", "replace"))
+            err_bytes = str(exc).encode("utf-8", "replace")
+            job.stderr.extend(err_bytes)
+            job.stderr_total += len(err_bytes)
         finally:
             if job.windows_job is not None:
                 job.windows_job.close()
@@ -350,14 +442,15 @@ def register_commands(ctx):
         tail_bytes: Annotated[int, Field(ge=1, le=LOG_LIMIT)] = 8000,
         wait_seconds: Annotated[float, Field(ge=0, le=20)] = 0,
         compact: bool = False,
+        incremental: bool = True,
     ) -> CommandResult:
-        """Read the last stdout and stderr, status and exit code of your command. Pass wait_seconds (0..20) to wait up to that long for a running job to finish, returning immediately once it exits."""
+        """Read new stdout and stderr since the previous status read (incremental by default), plus status and exit code. Pass incremental=false to re-read the full tail buffer, or wait_seconds (0..20) to wait up to that long for a running job to finish."""
         cid, _, _ = ctx.current_call()
         job = jobs.lookup(job_id, cid)
         if wait_seconds > 0 and not job.done.is_set():
             with anyio.move_on_after(wait_seconds):
                 await job.done.wait()
-        return job.result(tail_bytes, compact=compact)
+        return job.result(tail_bytes, compact=compact, incremental=incremental)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     async def stop_command(job_id: str) -> CommandResult:

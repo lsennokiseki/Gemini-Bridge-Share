@@ -189,7 +189,97 @@ def _extract_python_ast(text: str, lines: list[str]) -> tuple[str, list[dict[str
     return "python_ast", symbols
 
 
-def _scan_c_like_end_line(lines: list[str], start_idx: int) -> int | None:
+_JS_REGEX_PREFIX_WORDS = frozenset(
+    {"return", "case", "throw", "typeof", "void", "delete", "in", "of", "instanceof", "new", "else", "yield", "await"}
+)
+
+
+def _is_js_regex_context(line: str, slash_idx: int) -> bool:
+    k = slash_idx - 1
+    while k >= 0 and line[k].isspace():
+        k -= 1
+    if k < 0 or line[k] in "(=,:[!&|?;{}+-*~^%<>":
+        return True
+    if line[k].isalnum() or line[k] in ("_", "$"):
+        end = k + 1
+        while k > 0 and (line[k - 1].isalnum() or line[k - 1] in ("_", "$")):
+            k -= 1
+        return line[k:end] in _JS_REGEX_PREFIX_WORDS
+    return False
+
+
+def _scan_js_regex_end(line: str, slash_idx: int) -> int | None:
+    n = len(line)
+    if slash_idx + 1 >= n or line[slash_idx + 1] in ("/", "*"):
+        return None
+    j, in_class = slash_idx + 1, False
+    while j < n:
+        c = line[j]
+        if c == "\\":
+            j += 2
+        elif c == "[" and not in_class:
+            in_class, j = True, j + 1
+        elif c == "]" and in_class:
+            in_class, j = False, j + 1
+        elif c == "/" and not in_class:
+            j += 1
+            while j < n and line[j].isalpha():
+                j += 1
+            return j
+        else:
+            j += 1
+    return None
+
+
+def _step_c_like_lex(line: str, i: int, mode_stack: list[str], expr_depths: list[int], allow_regex: bool) -> int | None:
+    mode, ch = mode_stack[-1], line[i]
+    nxt = line[i + 1] if i + 1 < len(line) else ""
+    if mode == "block_comment":
+        if ch == "*" and nxt == "/":
+            mode_stack.pop()
+            return i + 2
+        return i + 1
+    if mode in ("single", "double"):
+        if ch == "\\":
+            return i + 2
+        if (mode == "single" and ch == "'") or (mode == "double" and ch == '"'):
+            mode_stack.pop()
+        return i + 1
+    if mode == "template":
+        if ch == "\\":
+            return i + 2
+        if ch == "$" and nxt == "{":
+            mode_stack.append("template_expr")
+            expr_depths.append(1)
+            return i + 2
+        if ch == "`":
+            mode_stack.pop()
+        return i + 1
+    if ch == "/" and nxt == "/":
+        return -1
+    if ch == "/" and nxt == "*":
+        mode_stack.append("block_comment")
+        return i + 2
+    if allow_regex and ch == "/" and _is_js_regex_context(line, i):
+        reg_end = _scan_js_regex_end(line, i)
+        if reg_end is not None:
+            return reg_end
+    if ch in ("'", '"', "`"):
+        mode_stack.append({"'": "single", '"': "double", "`": "template"}[ch])
+        return i + 1
+    if mode == "template_expr":
+        if ch == "{":
+            expr_depths[-1] += 1
+        elif ch == "}":
+            expr_depths[-1] -= 1
+            if expr_depths[-1] == 0:
+                expr_depths.pop()
+                mode_stack.pop()
+        return i + 1
+    return None
+
+
+def _scan_c_like_end_line(lines: list[str], start_idx: int, *, allow_regex: bool = False) -> int | None:
     """Scan up to _MAX_SCAN_LINES using C-like lexical rules (quotes, backticks, //, /* */)."""
     limit = min(len(lines), start_idx + _MAX_SCAN_LINES)
     mode_stack: list[str] = ["normal"]
@@ -203,74 +293,14 @@ def _scan_c_like_end_line(lines: list[str], start_idx: int) -> int | None:
         i = 0
         n = len(line)
         while i < n:
-            mode = mode_stack[-1]
+            next_i = _step_c_like_lex(line, i, mode_stack, expr_depths, allow_regex)
+            if next_i is not None:
+                if next_i < 0:
+                    break
+                i = next_i
+                continue
+
             ch = line[i]
-            nxt = line[i + 1] if i + 1 < n else ""
-
-            if mode == "block_comment":
-                if ch == "*" and nxt == "/":
-                    mode_stack.pop()
-                    i += 2
-                else:
-                    i += 1
-                continue
-
-            if mode in ("single", "double"):
-                if ch == "\\":
-                    i += 2
-                elif (mode == "single" and ch == "'") or (mode == "double" and ch == '"'):
-                    mode_stack.pop()
-                    i += 1
-                else:
-                    i += 1
-                continue
-
-            if mode == "template":
-                if ch == "\\":
-                    i += 2
-                elif ch == "$" and nxt == "{":
-                    mode_stack.append("template_expr")
-                    expr_depths.append(1)
-                    i += 2
-                elif ch == "`":
-                    mode_stack.pop()
-                    i += 1
-                else:
-                    i += 1
-                continue
-
-            # mode is "normal" or "template_expr"
-            if ch == "/" and nxt == "/":
-                break
-            if ch == "/" and nxt == "*":
-                mode_stack.append("block_comment")
-                i += 2
-                continue
-            if ch == "'":
-                mode_stack.append("single")
-                i += 1
-                continue
-            if ch == '"':
-                mode_stack.append("double")
-                i += 1
-                continue
-            if ch == "`":
-                mode_stack.append("template")
-                i += 1
-                continue
-
-            if mode == "template_expr":
-                if ch == "{":
-                    expr_depths[-1] += 1
-                elif ch == "}":
-                    expr_depths[-1] -= 1
-                    if expr_depths[-1] == 0:
-                        expr_depths.pop()
-                        mode_stack.pop()
-                i += 1
-                continue
-
-            # Top-level normal code for this declaration
             if not found_open:
                 if ch == "(":
                     paren_depth += 1
@@ -422,7 +452,7 @@ def _extract_js_ts(lines: list[str]) -> list[dict[str, object]]:
                             "kind": kind,
                             "name": m.group(1),
                             "start_line": idx + 1,
-                            "end_line": _scan_c_like_end_line(lines, idx),
+                            "end_line": _scan_c_like_end_line(lines, idx, allow_regex=True),
                             "signature": _make_sig(line),
                         }
                     )
@@ -432,61 +462,13 @@ def _extract_js_ts(lines: list[str]) -> list[dict[str, object]]:
         i = 0
         n = len(line)
         while i < n:
-            mode = mode_stack[-1]
-            ch = line[i]
-            nxt = line[i + 1] if i + 1 < n else ""
-            if mode == "block_comment":
-                if ch == "*" and nxt == "/":
-                    mode_stack.pop()
-                    i += 2
-                else:
-                    i += 1
-            elif mode in ("single", "double"):
-                if ch == "\\":
-                    i += 2
-                elif (mode == "single" and ch == "'") or (mode == "double" and ch == '"'):
-                    mode_stack.pop()
-                    i += 1
-                else:
-                    i += 1
-            elif mode == "template":
-                if ch == "\\":
-                    i += 2
-                elif ch == "$" and nxt == "{":
-                    mode_stack.append("template_expr")
-                    expr_depths.append(1)
-                    i += 2
-                elif ch == "`":
-                    mode_stack.pop()
-                    i += 1
-                else:
-                    i += 1
+            next_i = _step_c_like_lex(line, i, mode_stack, expr_depths, allow_regex=True)
+            if next_i is None:
+                i += 1
+            elif next_i < 0:
+                break
             else:
-                if ch == "/" and nxt == "/":
-                    break
-                if ch == "/" and nxt == "*":
-                    mode_stack.append("block_comment")
-                    i += 2
-                elif ch == "'":
-                    mode_stack.append("single")
-                    i += 1
-                elif ch == '"':
-                    mode_stack.append("double")
-                    i += 1
-                elif ch == "`":
-                    mode_stack.append("template")
-                    i += 1
-                elif mode == "template_expr":
-                    if ch == "{":
-                        expr_depths[-1] += 1
-                    elif ch == "}":
-                        expr_depths[-1] -= 1
-                        if expr_depths[-1] == 0:
-                            expr_depths.pop()
-                            mode_stack.pop()
-                    i += 1
-                else:
-                    i += 1
+                i = next_i
     return symbols
 
 
@@ -693,11 +675,17 @@ def _extract_all_symbols(path: Path | str, text: str) -> tuple[str, list[dict[st
     return "unsupported", []
 
 
+def parse_symbols(path: Path | str, text: str) -> tuple[str, list[dict[str, object]]]:
+    """Parse and return `(parser_name, symbols)` once for reuse across repeated symbol lookups."""
+    return _extract_all_symbols(path, text)
+
+
 def extract_outline(
     path: Path | str,
     text: str,
     *,
     max_symbols: int = DEFAULT_MAX_SYMBOLS,
+    preparsed: tuple[str, list[dict[str, object]]] | None = None,
 ) -> dict[str, object]:
     """Extract code/document symbol outline without external dependencies.
     Returns: {
@@ -707,7 +695,7 @@ def extract_outline(
     }
     """
     cap = max(1, min(MAX_OUTLINE_SYMBOLS, int(max_symbols or DEFAULT_MAX_SYMBOLS)))
-    parser, symbols = _extract_all_symbols(path, text)
+    parser, symbols = preparsed if preparsed is not None else _extract_all_symbols(path, text)
     truncated = len(symbols) > cap
     return {
         "parser": parser,
@@ -728,13 +716,15 @@ def resolve_symbol_range(
     path: Path | str,
     text: str,
     symbol: str,
+    *,
+    preparsed: tuple[str, list[dict[str, object]]] | None = None,
 ) -> dict[str, object]:
     """Locate a unique symbol's line range (start_line, end_line) or raise ValueError with disambiguation/close-match hints."""
     query = (symbol or "").strip()
     if not query:
         raise ValueError("Symbol name must not be empty.")
 
-    parser, symbols = _extract_all_symbols(path, text)
+    parser, symbols = preparsed if preparsed is not None else _extract_all_symbols(path, text)
     if parser == "unsupported":
         raise ValueError(
             f"Symbol outline is not supported for '{Path(path).name}'; read by start_line/max_lines instead."

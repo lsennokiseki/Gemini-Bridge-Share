@@ -600,7 +600,7 @@ if ($useNamedTunnel) {
         Rotate-LogIfLarge -Path $CfLogFile -PrevPath $CfPrevLogFile
         Write-SafeLog -Path $AutostartLogFile -Message "[$tsStart] [autostart] Restarting cloudflared only ($NamedTunnelName)..."
         $cfProc = Start-Process -FilePath $CfExePath `
-            -ArgumentList @("tunnel", "run", $NamedTunnelName) `
+            -ArgumentList @("tunnel", "--protocol", "http2", "run", $NamedTunnelName) `
             -WindowStyle Hidden `
             -RedirectStandardOutput $CfLogFile `
             -RedirectStandardError $CfErrLogFile `
@@ -639,7 +639,7 @@ if ($useNamedTunnel) {
         Rotate-LogIfLarge -Path $CfLogFile -PrevPath $CfPrevLogFile
         $cfStatusMsg = "[$tsStart] [autostart] Starting named tunnel ($NamedTunnelName)..."
         $cfProc = Start-Process -FilePath $CfExePath `
-            -ArgumentList @("tunnel", "run", $NamedTunnelName) `
+            -ArgumentList @("tunnel", "--protocol", "http2", "run", $NamedTunnelName) `
             -WindowStyle Hidden `
             -RedirectStandardOutput $CfLogFile `
             -RedirectStandardError $CfErrLogFile `

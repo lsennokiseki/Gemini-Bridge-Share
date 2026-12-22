@@ -86,7 +86,8 @@ def resolve_powershell_binary():
 def environment():
     keys = ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "PATH", "TEMP", "TMP",
             "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES",
-            "PROGRAMFILES(X86)", "PSMODULEPATH", "HOMEDRIVE", "HOMEPATH")
+            "PROGRAMFILES(X86)", "PSMODULEPATH", "HOMEDRIVE", "HOMEPATH",
+            "GITHUB_TOKEN", "GH_TOKEN")
     env = {key: os.environ[key] for key in keys if key in os.environ}
     return env | {"PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
 
@@ -181,4 +182,5 @@ if __name__ == "__main__":
     handle = win32job.OpenJobObject(win32job.JOB_OBJECT_ASSIGN_PROCESS, False, sys.argv[1])
     win32job.AssignProcessToJobObject(handle, win32api.GetCurrentProcess())
     handle.Close()
-    sys.exit(subprocess.call(sys.argv[2:], stdin=subprocess.DEVNULL))
+    extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+    sys.exit(subprocess.call(sys.argv[2:], stdin=subprocess.DEVNULL, **extra))

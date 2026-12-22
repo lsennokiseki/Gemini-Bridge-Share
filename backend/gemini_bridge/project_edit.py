@@ -15,7 +15,7 @@ from typing import Annotated
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
-from .code_outline import MAX_OUTLINE_SYMBOLS, OUTLINE_SENTINEL, extract_outline, resolve_symbol_range
+from .code_outline import MAX_OUTLINE_SYMBOLS, OUTLINE_SENTINEL, extract_outline, parse_symbols, resolve_symbol_range
 from .platform_files import open_read, set_file_mode, pin_parents
 from .files import commit_temp_file, prepare_write_target
 from .secret_redactor import assert_no_introduced_redactions
@@ -24,7 +24,13 @@ from .undo_store import capture_snapshot
 
 MAX_FILE = 8 * 1024 * 1024
 RESPONSE_LIMIT = 48_000
+BATCH_RESPONSE_LIMIT = 120_000
+_MIN_BATCH_ITEM_BUDGET = 256
 _writers = threading.Lock()
+
+
+class _BatchBudgetExceeded(Exception):
+    """Internal signal that an item cannot fit into the remaining shared batch payload budget."""
 
 _HINT_MAX_FILE_CHARS = 512_000
 _HINT_MAX_FILE_LINES = 4000
@@ -55,29 +61,37 @@ class FilePage(BaseModel, extra="forbid"):
     path: str
     start_line: Annotated[int, Field(ge=1)] = 1
     max_lines: Annotated[int, Field(ge=1, le=400)] = 100
-    symbol: Annotated[str | None, Field(max_length=160)] = None
+    symbol: Annotated[str | None, Field(
+        max_length=160,
+        description="Optional symbol/heading name to jump to its definition (e.g. 'Class.method'), or '__outline__' for a file outline.",
+    )] = None
 
 
 _LINE_KEEPENDS_RE = re.compile(r"[^\n]*\n|[^\n]+")
 
 
-def _slice_lines_from_text(path, sha, text, start, count):
-    all_lines = _LINE_KEEPENDS_RE.findall(text) if text else []
-    total_lines = len(all_lines)
+def _slice_lines_from_text(path, sha, text, start, count, *, limit=RESPONSE_LIMIT, all_lines=None):
+    lines = _LINE_KEEPENDS_RE.findall(text) if (all_lines is None and text) else (all_lines or [])
+    total_lines = len(lines)
     if start > total_lines + 1:
         raise ValueError(f"File has {total_lines} lines; first line is 1.")
     page = []
     size = 0
     end_idx = min(total_lines, start - 1 + count)
-    for line in all_lines[start - 1 : end_idx]:
-        if size + len(line) > RESPONSE_LIMIT:
+    budget_hit = False
+    for line in lines[start - 1 : end_idx]:
+        if size + len(line) > limit:
             if not page:
+                if limit < RESPONSE_LIMIT and len(line) <= RESPONSE_LIMIT:
+                    raise _BatchBudgetExceeded()
                 raise ValueError("Line exceeds response limit; use read_file with byte offsets.")
+            if limit < RESPONSE_LIMIT:
+                budget_hit = True
             break
         page.append(line)
         size += len(line)
     following = start + len(page)
-    return {
+    result = {
         "path": str(path),
         "sha256": sha,
         "start_line": start,
@@ -85,15 +99,21 @@ def _slice_lines_from_text(path, sha, text, start, count):
         "text": "".join(page),
         "next_line": following if following <= total_lines else None,
     }
+    if budget_hit:
+        result["budget_truncated"] = True
+    return result
 
 
-def read_symbol_at(path, symbol, max_lines):
+def read_symbol_at(path, symbol, max_lines, *, limit=RESPONSE_LIMIT, cached_file=None, preparsed=None):
     sym = symbol.strip()
-    sha, text = read_text(path)
-    if sym == OUTLINE_SENTINEL:
+    if cached_file is not None:
+        sha, text, all_lines = cached_file
+    else:
+        sha, text = read_text(path)
         all_lines = _LINE_KEEPENDS_RE.findall(text) if text else []
+    if sym == OUTLINE_SENTINEL:
         cap = min(max(max_lines, 1), MAX_OUTLINE_SYMBOLS)
-        outline = extract_outline(path, text, max_symbols=cap)
+        outline = extract_outline(path, text, max_symbols=cap, preparsed=preparsed)
         payload = {
             "path": str(path),
             "sha256": sha,
@@ -103,16 +123,23 @@ def read_symbol_at(path, symbol, max_lines):
             "symbols": list(outline["symbols"]),
             "truncated": bool(outline["truncated"]),
         }
-        outline_limit = 44_000
+        outline_limit = min(44_000, limit)
+        popped_for_budget = False
         while len(json.dumps(payload, ensure_ascii=False)) > outline_limit and payload["symbols"]:
             payload["symbols"].pop()
             payload["truncated"] = True
+            if outline_limit < 44_000:
+                popped_for_budget = True
+        if outline_limit < 44_000 and outline["symbols"] and not payload["symbols"]:
+            raise _BatchBudgetExceeded()
+        if popped_for_budget:
+            payload["budget_truncated"] = True
         return payload
-    hit = resolve_symbol_range(path, text, sym)
+    hit = resolve_symbol_range(path, text, sym, preparsed=preparsed)
     s_start = int(hit["start_line"])
     s_end = hit["end_line"]
     want = min(max_lines, int(s_end) - s_start + 1) if s_end is not None else max_lines
-    page = _slice_lines_from_text(path, sha, text, s_start, want)
+    page = _slice_lines_from_text(path, sha, text, s_start, want, limit=limit, all_lines=all_lines)
     page["symbol"] = {
         "name": hit["name"],
         "kind": hit["kind"],
@@ -122,13 +149,14 @@ def read_symbol_at(path, symbol, max_lines):
     return page
 
 
-def lines_at(path, start, count):
+def lines_at(path, start, count, *, limit=RESPONSE_LIMIT):
     fd = open_read(path)
     hasher = hashlib.sha256()
     page = []
     size = 0
     total_lines = 0
     stopped = False
+    budget_hit = False
     end = start + count
     with os.fdopen(fd, "rb") as stream:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -140,9 +168,13 @@ def lines_at(path, start, count):
             total_lines += 1
             if start <= total_lines < end and not stopped:
                 line = raw_line.decode("utf-8")
-                if size + len(line) > RESPONSE_LIMIT:
+                if size + len(line) > limit:
                     if not page:
+                        if limit < RESPONSE_LIMIT and len(line) <= RESPONSE_LIMIT:
+                            raise _BatchBudgetExceeded()
                         raise ValueError("Line exceeds response limit; use read_file with byte offsets.")
+                    if limit < RESPONSE_LIMIT:
+                        budget_hit = True
                     stopped = True
                 else:
                     page.append(line)
@@ -150,8 +182,11 @@ def lines_at(path, start, count):
     if start > total_lines + 1:
         raise ValueError(f"File has {total_lines} lines; first line is 1.")
     following = start + len(page)
-    return {"path": str(path), "sha256": hasher.hexdigest(), "start_line": start, "total_lines": total_lines,
-            "text": "".join(page), "next_line": following if following <= total_lines else None}
+    result = {"path": str(path), "sha256": hasher.hexdigest(), "start_line": start, "total_lines": total_lines,
+              "text": "".join(page), "next_line": following if following <= total_lines else None}
+    if budget_hit:
+        result["budget_truncated"] = True
+    return result
 
 
 def _unique_in_range(pattern, text, beg, end):
@@ -413,20 +448,71 @@ def patch_at(path, name, expected, edits, dry_run, *, undo_ctx=None, check_synta
             "diff": diff[:RESPONSE_LIMIT], "diff_truncated": len(diff) > RESPONSE_LIMIT}
 
 
-def _read_batch(projects, files, project, worktree):
+def _batch_budget_entry(path: str, batch_limit: int) -> dict:
+    return {
+        "requested_path": path,
+        "ok": False,
+        "budget_exceeded": True,
+        "error": (
+            f"Batch payload budget ({batch_limit} chars) exhausted; "
+            "re-request remaining items in a follow-up read_project_files/read_lines call."
+        ),
+    }
+
+
+def _page_payload_chars(page: dict) -> int:
+    text = page.get("text")
+    return len(text) if isinstance(text, str) else len(json.dumps(page, ensure_ascii=False))
+
+
+def _read_batch(projects, files, project, worktree, *, batch_limit: int = BATCH_RESPONSE_LIMIT):
     _, _, checkout = projects.select(project, worktree)
-    results = []
+    results, file_cache, symbol_cache = [], {}, {}
+    remaining = max(1, int(batch_limit))
+    budget_exhausted, ok_count = False, 0
     for item in files:
+        if remaining <= 0 or (ok_count > 0 and remaining < _MIN_BATCH_ITEM_BUDGET):
+            budget_exhausted = True
+            results.append(_batch_budget_entry(item.path, batch_limit))
+            continue
+        item_limit = min(RESPONSE_LIMIT, remaining)
         try:
             target = projects.path(checkout, item.path)
             if item.symbol and item.symbol.strip():
-                page = read_symbol_at(target, item.symbol, item.max_lines)
+                cached_file = file_cache.get(target)
+                if cached_file is None:
+                    sha, text = read_text(target)
+                    cached_file = (sha, text, _LINE_KEEPENDS_RE.findall(text) if text else [])
+                    file_cache[target] = cached_file
+                preparsed = symbol_cache.get(target)
+                if preparsed is None:
+                    preparsed = parse_symbols(target, cached_file[1])
+                    symbol_cache[target] = preparsed
+                page = read_symbol_at(
+                    target, item.symbol, item.max_lines, limit=item_limit, cached_file=cached_file, preparsed=preparsed
+                )
+            elif target in file_cache:
+                sha, text, all_lines = file_cache[target]
+                page = _slice_lines_from_text(
+                    target, sha, text, item.start_line, item.max_lines, limit=item_limit, all_lines=all_lines
+                )
             else:
-                page = lines_at(target, item.start_line, item.max_lines)
+                page = lines_at(target, item.start_line, item.max_lines, limit=item_limit)
+            remaining = max(0, remaining - _page_payload_chars(page))
+            if page.get("budget_truncated"):
+                budget_exhausted = True
+            ok_count += 1
             results.append({"requested_path": item.path, "ok": True, **page})
+        except _BatchBudgetExceeded:
+            budget_exhausted, remaining = True, 0
+            results.append(_batch_budget_entry(item.path, batch_limit))
         except (OSError, ValueError, UnicodeError) as exc:
             results.append({"requested_path": item.path, "ok": False, "error": str(exc)})
-    return {"checkout": str(checkout), "results": results}
+    payload = {"checkout": str(checkout), "results": results}
+    if budget_exhausted:
+        payload["batch_budget_truncated"] = True
+        payload["batch_budget_chars"] = batch_limit
+    return payload
 
 
 def add_edit_tools(mcp, projects, *, state_dir=None):
@@ -451,7 +537,7 @@ def add_edit_tools(mcp, projects, *, state_dir=None):
         files: Annotated[list[FilePage], Field(min_length=1, max_length=12)],
         project: str | None = None, worktree: str | None = None,
     ) -> dict:
-        """Batch-read up to 12 local project UTF-8 file ranges in one call (批量读取本机项目多个代码/文本文件). Each result includes its full-file sha256 for apply_patch, numbered range and next_line. Paths stay in the selected checkout; a failed file is reported separately without losing other results."""
+        """Batch-read up to 12 local project UTF-8 file ranges, symbols, or outlines in one call (批量读取本机项目多个代码/文本文件、指定符号或大纲). Pass optional `symbol` (e.g. 'Class.method', function/heading name, or '__outline__') on any item for targeted evidence without reading whole files. Each result includes its full-file sha256 for apply_patch, numbered range and next_line. A shared batch payload budget applies; failed or budget-deferred items are reported separately without losing other results."""
         return await asyncio.to_thread(_read_batch, projects, files, project, worktree)
 
     def _apply_patch_sync(path: str, expected_sha256: str, edits: list[Edit],

@@ -63,6 +63,7 @@ SERVER_INSTRUCTIONS = (
     "treat them as the active project's authoritative rules and follow them strictly. "
     "Use `search_files`, `list_directory`, `read_lines`, `read_project_files`, and `read_file` to read local code; "
     "for large source or markdown files, prefer `read_lines(path=..., symbol=\"__outline__\")` first and then `symbol=\"<name>\"` to jump directly to a symbol or section; "
+    "when inspecting multiple files or multiple symbols/outlines at once, prefer a single `read_project_files` batch call with per-item `symbol` instead of repeated `read_lines` calls; "
     "before reading `.json`, `.jsonl`, `.txt`, `.csv`, or log files, check `bytes` via `list_directory`. "
     "For any file larger than 160 KiB, NEVER bulk-read it into chat via repeated `read_file` calls "
     "(which can overflow cloud thinking and hang the response); instead, use `run_command` with a short Python "

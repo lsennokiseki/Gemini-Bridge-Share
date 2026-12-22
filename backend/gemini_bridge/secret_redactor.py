@@ -9,7 +9,7 @@ import re
 import threading
 
 _VALID_MODES = frozenset({"runtime", "log", "bundle"})
-_ENV_SECRET_KEYS = ("GEMINI_BRIDGE_TUNNEL_TOKEN", "TUNNEL_TOKEN")
+_ENV_SECRET_KEYS = ("GEMINI_BRIDGE_TUNNEL_TOKEN", "TUNNEL_TOKEN", "GITHUB_TOKEN", "GH_TOKEN")
 
 _CACHE_LOCK = threading.Lock()
 _FILE_CACHE: dict[str, tuple[tuple[int, int] | None, tuple[str, ...]]] = {}

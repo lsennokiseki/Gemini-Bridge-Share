@@ -25,6 +25,7 @@ from .mcp_trace import (
 )
 from .permission_scope import Resolver, Scope, file_stamp, preview
 from .secret_redactor import redact_text
+from .session_concurrency import SessionConcurrencyGuard
 from .usage_metrics import measure_args_payload, measure_result_payload
 
 secret_url_subject = contextvars.ContextVar("bridge_secret_url_subject", default=None)
@@ -99,6 +100,7 @@ class Permissions(ApprovalWorkerMixin):
         self.plugins = plugins
         self.file_cards = None
         self.instruction_ledger = InstructionDeliveryLedger()
+        self.concurrency = SessionConcurrencyGuard()
         self.resolver = Resolver(projects, self.store, plugins.tools)
         auth.ticket_binding = self.ticket_binding
         mcp.permissions = self
@@ -484,6 +486,9 @@ class Permissions(ApprovalWorkerMixin):
                 )
                 final_result = res
                 return res
+            lease, waited_ms = await self.concurrency.acquire(cid, name, scope, mode, cur_sess)
+            if waited_ms > 0:
+                trace["concurrency_wait_ms"] = round(waited_ms)
             try:
                 result = await self.execute(cid, name, a, scope, revision, session=cur_sess)
             except Exception as exc:
@@ -494,6 +499,8 @@ class Permissions(ApprovalWorkerMixin):
                     self._redact_log(str(exc)[:800]),
                 )
                 raise
+            finally:
+                self.concurrency.release(lease)
             state, log = self.describe(result)
             await asyncio.to_thread(
                 self._record_call_event_sync, cid, scope.project, name, state,

@@ -44,13 +44,14 @@ export function createProjectSwitcherPanel(ctx) {
           ctx.showToast(`已恢复「${dispName}」`);
         } else {
           ctx.chat.setProjectHidden?.(p.id, true);
-          if (p.id === state.selectedProjectId && isHomeUrlPath(curPathNow)) {
-            const nextVisible = dash.projects.find((x) => x.id !== p.id && !ctx.chat.isProjectHidden?.(x.id));
-            if (nextVisible) {
-              state.selectedProjectId = nextVisible.id;
-              ctx.chat.setHomeProjectId(nextVisible.id);
-              ctx.syncPolicySelection(true);
-            }
+          const nextVisible = dash.projects.find((x) => x.id !== p.id && !ctx.chat.isProjectHidden?.(x.id));
+          if (nextVisible && ctx.chat.getHomeProjectId?.() === p.id) {
+            ctx.chat.setHomeProjectId(nextVisible.id);
+          }
+          if (p.id === state.selectedProjectId && isHomeUrlPath(curPathNow) && nextVisible) {
+            state.selectedProjectId = nextVisible.id;
+            ctx.chat.setHomeProjectId(nextVisible.id);
+            ctx.syncPolicySelection(true);
           }
           ctx.renderAll();
           ctx.showToast(`已隐藏「${dispName}」（可在下方“已隐藏”中随时恢复）`);
