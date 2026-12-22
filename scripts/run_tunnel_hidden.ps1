@@ -384,14 +384,28 @@ function Wait-PublicHealthz {
 }
 
 function Show-BalloonNotification {
-    param([string]$Title, [string]$Message)
+    param(
+        [string]$Title,
+        [string]$Message,
+        [ValidateSet("Info", "Warning", "Error")]
+        [string]$Level = "Info"
+    )
     try {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
         Add-Type -AssemblyName System.Drawing -ErrorAction Stop
         $icon = New-Object System.Windows.Forms.NotifyIcon
-        $icon.Icon = [System.Drawing.SystemIcons]::Information
+        $icon.Icon = switch ($Level) {
+            "Error"   { [System.Drawing.SystemIcons]::Error }
+            "Warning" { [System.Drawing.SystemIcons]::Warning }
+            default   { [System.Drawing.SystemIcons]::Information }
+        }
+        $tipIcon = switch ($Level) {
+            "Error"   { [System.Windows.Forms.ToolTipIcon]::Error }
+            "Warning" { [System.Windows.Forms.ToolTipIcon]::Warning }
+            default   { [System.Windows.Forms.ToolTipIcon]::Information }
+        }
         $icon.Visible = $true
-        $icon.ShowBalloonTip(5000, $Title, $Message, [System.Windows.Forms.ToolTipIcon]::Info)
+        $icon.ShowBalloonTip(5000, $Title, $Message, $tipIcon)
         Start-Sleep -Milliseconds 3500
         $icon.Dispose()
     } catch {}
@@ -642,24 +656,18 @@ if ($useNamedTunnel) {
         Stop-GeminiBridgeServe -PidFile $BridgePidFile -Port $NamedTunnelPort -GracefulWaitSeconds 7 -ForceWaitSeconds 2 -AppDataRoot $AppDataRoot
     }
 
-    # 3. 启动新的 gemini-bridge serve 并记录 PID
+    # 3. 启动新的 gemini-bridge serve 并记录 PID（支持秒退或假死自动清理并重试）
     Rotate-LogIfLarge -Path $LogFile -PrevPath $PrevLogFile
     $tsServe = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
     Write-SafeLog -Path $AutostartLogFile -Message $cfStatusMsg
     Write-SafeLog -Path $AutostartLogFile -Message "[$tsServe] [autostart] Starting gemini-bridge serve (port=$NamedTunnelPort, restartMcpOnly=$RestartMcpOnly)..."
-    $proc = Start-Process -FilePath $ExePath `
-        -ArgumentList @("serve", "--port", "$NamedTunnelPort", "--origin", $NamedTunnelOrigin) `
-        -WindowStyle Hidden `
-        -RedirectStandardOutput $LogFile `
-        -RedirectStandardError $ErrLogFile `
-        -PassThru
-    Set-Content -Path $BridgePidFile -Value ([string]$proc.Id) -Encoding UTF8 -NoNewline
 
-    # 4. 等待 /healthz 就绪并刷新 runtime.json（最多 15 秒），就绪后直接退出脚本（不驻留 PowerShell）
-    $healthOk = Wait-BridgeHealthz -Port $NamedTunnelPort -TimeoutSeconds 10
-    if ($proc.HasExited -and -not $healthOk) {
-        # 若因端口刚释放瞬态碰撞导致首次秒退，短暂等待端口后自动重试一次
-        Wait-PortReleased -Port $NamedTunnelPort -TimeoutMs 2000
+    $maxAttempts = 3
+    $proc = $null
+    $healthOk = $false
+    $newMcpUrl = $null
+
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
         $proc = Start-Process -FilePath $ExePath `
             -ArgumentList @("serve", "--port", "$NamedTunnelPort", "--origin", $NamedTunnelOrigin) `
             -WindowStyle Hidden `
@@ -667,28 +675,42 @@ if ($useNamedTunnel) {
             -RedirectStandardError $ErrLogFile `
             -PassThru
         Set-Content -Path $BridgePidFile -Value ([string]$proc.Id) -Encoding UTF8 -NoNewline
+
+        # 4. 等待 /healthz 就绪并刷新 runtime.json（避免进程秒退或 WinError 64 假死）
         $healthOk = Wait-BridgeHealthz -Port $NamedTunnelPort -TimeoutSeconds 10
-    }
-    $deadline = (Get-Date).AddSeconds(15)
-    $newMcpUrl = $null
-    while ((Get-Date) -lt $deadline) {
-        if ($proc.HasExited) {
+        if (-not $healthOk -and -not $proc.HasExited) {
+            # 再多等 5 秒，覆盖冷启动稍慢但未死锁的情况
+            $healthOk = Wait-BridgeHealthz -Port $NamedTunnelPort -TimeoutSeconds 5
+        }
+
+        if ($healthOk) {
+            $deadline = (Get-Date).AddSeconds(5)
+            while ((Get-Date) -lt $deadline) {
+                if (Test-Path $RuntimeJson) {
+                    try {
+                        $item = Get-Item $RuntimeJson
+                        $rt = Get-Content $RuntimeJson -Raw -Encoding UTF8 | ConvertFrom-Json
+                        if ($rt.origin -and $rt.mcpPath -and ($item.LastWriteTimeUtc -gt $prevMtime -or [string]$rt.origin -ne $prevOrigin -or $healthOk)) {
+                            $newMcpUrl = "$($rt.origin.TrimEnd('/'))$($rt.mcpPath)"
+                            break
+                        }
+                    } catch {}
+                }
+                Start-Sleep -Milliseconds 300
+            }
             break
         }
-        if (Test-Path $RuntimeJson) {
-            try {
-                $item = Get-Item $RuntimeJson
-                $rt = Get-Content $RuntimeJson -Raw -Encoding UTF8 | ConvertFrom-Json
-                if ($rt.origin -and $rt.mcpPath -and ($item.LastWriteTimeUtc -gt $prevMtime -or [string]$rt.origin -ne $prevOrigin -or $healthOk)) {
-                    $newMcpUrl = "$($rt.origin.TrimEnd('/'))$($rt.mcpPath)"
-                    break
-                }
-            } catch {}
+
+        $failState = if ($proc.HasExited) { "exited" } else { "unresponsive/hung" }
+        $tsRetry = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+        if ($attempt -lt $maxAttempts) {
+            Write-SafeLog -Path $AutostartLogFile -Message "[$tsRetry] [autostart] Attempt $attempt/$maxAttempts failed (bridge PID=$($proc.Id), state=$failState); cleaning up and retrying..."
+            Stop-GeminiBridgeServe -PidFile $BridgePidFile -Port $NamedTunnelPort -GracefulWaitSeconds 3 -ForceWaitSeconds 2 -AppDataRoot $AppDataRoot
+            Wait-PortReleased -Port $NamedTunnelPort -TimeoutMs 2000
+            Start-Sleep -Milliseconds 500
+        } else {
+            Write-SafeLog -Path $AutostartLogFile -Message "[$tsRetry] [autostart] Attempt $attempt/$maxAttempts failed (bridge PID=$($proc.Id), state=$failState)."
         }
-        Start-Sleep -Milliseconds 300
-    }
-    if (-not $healthOk) {
-        $healthOk = Wait-BridgeHealthz -Port $NamedTunnelPort -TimeoutSeconds 5
     }
 
     $tsReady = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
@@ -710,7 +732,8 @@ if ($useNamedTunnel) {
             Show-BalloonNotification -Title "Gemini Bridge 已就绪" -Message "固定隧道已连接：`n$displayUrl"
         }
     } else {
-        Write-SafeLog -Path $AutostartLogFile -Message "[$tsReady] [autostart] WARNING: gemini-bridge serve (PID=$($proc.Id)) healthz did not return ready within timeout."
+        Write-SafeLog -Path $AutostartLogFile -Message "[$tsReady] [autostart] WARNING: gemini-bridge serve (PID=$($proc.Id)) healthz did not return ready after $maxAttempts attempts."
+        Show-BalloonNotification -Title "Gemini Bridge 启动失败" -Message "连续 $maxAttempts 次启动后端口 $NamedTunnelPort 仍未就绪，请检查日志：`n$AutostartLogFile" -Level "Error"
     }
     return
 }

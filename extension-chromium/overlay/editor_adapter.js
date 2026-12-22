@@ -29,8 +29,9 @@ function hasAttrPrefix(node, prefixes) {
 function detectTier1(ed) {
   if (!ed) return null;
   if (isTextControl(ed)) return ENGINE.TEXTAREA;
-  if (ed.hasAttribute?.("data-lexical-editor") || ed.querySelector?.("[data-lexical-text], [data-lexical-decorator], [data-at-mention-chip]")) return ENGINE.LEXICAL;
+  if (ed.hasAttribute?.("data-lexical-editor") || ed.querySelector?.("[data-lexical-text], [data-lexical-decorator]")) return ENGINE.LEXICAL;
   if (ed.classList?.contains?.("ql-editor") || /(?:^|\s)ql-editor(?:\s|$)/.test(classStr(ed)) || ed.closest?.("rich-textarea, .ql-container")) return ENGINE.QUILL;
+  if (ed.querySelector?.("[data-at-mention-chip]")) return ENGINE.LEXICAL;
   return null;
 }
 
@@ -218,7 +219,7 @@ function recordMethodOutcome(ed, rec, kind, method, ok, pillEl) {
 
 function isSendButtonEl(btn) {
   if (!btn || btn.disabled || btn.getAttribute?.("aria-disabled") === "true") return false;
-  if (btn.matches?.('[aria-label*="Stop" i], [aria-label*="停止"], .stop')) return false;
+  if (btn.matches?.('[aria-label*="Stop" i], [aria-label*="停止"], [aria-label*="中断"], .stop')) return false;
   return Boolean(btn.matches?.('[aria-label*="Send" i], [aria-label*="发送"], [aria-label*="Submit" i], [aria-label*="提交"], [data-test-id*="send" i], .send-button') || btn.closest?.(".send-button-container"));
 }
 

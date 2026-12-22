@@ -112,6 +112,7 @@ export function mountGeminiBridgeOverlay({
     moreSettingsOpen: false,
     projectMenuOpen: false,
     quickProjMenuOpen: false,
+    hiddenProjectsExpanded: false,
     usageMenuOpen: false,
     usageLoading: false,
     usageError: null,
@@ -378,15 +379,18 @@ export function mountGeminiBridgeOverlay({
     }
     const curPath = location.pathname || "/";
     const validIds = new Set(dash.projects.map((p) => p.id));
+    const visibleProjects = dash.projects.filter((p) => !chatBinding.isProjectHidden?.(p.id));
+    const fallbackPool = visibleProjects.length > 0 ? visibleProjects : dash.projects;
+    const fallbackProject = fallbackPool.find((p) => p.isDefault) ?? fallbackPool[0];
     const boundPid = chatBinding.getBoundProjectForPath(curPath);
     if (boundPid && validIds.has(boundPid)) {
       state.selectedProjectId = boundPid;
     } else if (isHomeUrlPath(curPath)) {
       const homePid = chatBinding.getHomeProjectId();
       state.selectedProjectId =
-        homePid && validIds.has(homePid)
+        homePid && validIds.has(homePid) && (!chatBinding.isProjectHidden?.(homePid) || visibleProjects.length === 0)
           ? homePid
-          : (dash.projects.find((p) => p.isDefault) ?? dash.projects[0]).id;
+          : fallbackProject.id;
     } else {
       const domBound = chatBinding.detectBoundProjectFromDom?.(document, validIds);
       if (domBound && validIds.has(domBound)) {
@@ -395,9 +399,9 @@ export function mountGeminiBridgeOverlay({
       } else {
         const homePid = chatBinding.getHomeProjectId();
         state.selectedProjectId =
-          homePid && validIds.has(homePid)
+          homePid && validIds.has(homePid) && (!chatBinding.isProjectHidden?.(homePid) || visibleProjects.length === 0)
             ? homePid
-            : (dash.projects.find((p) => p.isDefault) ?? dash.projects[0]).id;
+            : fallbackProject.id;
       }
     }
     const project = dash.projects.find((p) => p.id === state.selectedProjectId);
@@ -597,6 +601,7 @@ export function mountGeminiBridgeOverlay({
     effectiveConnectorName: () => connectorActions.effectiveConnectorName(),
     isConnectorActiveNow: () => connectorActions.isConnectorActiveNow(),
     isUserTypingInComposer: (ms) => composerEvents.isUserTypingInComposer(ms),
+    isPageGenerating: () => mcpActivity.isGeminiGenerating(),
     triggerActivateConnector: (n, opt) => connectorActions.triggerActivateConnector(n, opt),
     syncConnectorActiveState: (tr, opt) => connectorActions.syncConnectorActiveState(tr, opt),
     markChatPathActivated: (p) => connectorActions.markChatPathActivated(p),
@@ -899,6 +904,12 @@ export function mountGeminiBridgeOverlay({
   const onCurrentEntryChange = () => {
     if (!destroyed) layoutShuttle.scheduleTrack(620, true);
   };
+  const onVisibilityChange = () => {
+    if (!destroyed && !document.hidden) {
+      activationFsm.onVisibilityVisible?.();
+      layoutShuttle.syncAnchors(false);
+    }
+  };
 
   window.addEventListener("resize", onResize, { passive: true });
   window.addEventListener("popstate", onPopState);
@@ -906,6 +917,7 @@ export function mountGeminiBridgeOverlay({
   window.addEventListener("load", onWindowLoad);
   window.addEventListener("pagehide", onPageHide);
   window.addEventListener("beforeunload", onPageHide);
+  document.addEventListener("visibilitychange", onVisibilityChange);
   document.addEventListener("transitionend", onTransitionEnd, true);
   try {
     globalThis.navigation?.addEventListener?.("currententrychange", onCurrentEntryChange);
@@ -1047,6 +1059,7 @@ export function mountGeminiBridgeOverlay({
       window.removeEventListener("load", onWindowLoad);
       window.removeEventListener("pagehide", onPageHide);
       window.removeEventListener("beforeunload", onPageHide);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       document.removeEventListener("transitionend", onTransitionEnd, true);
       observer.disconnect();
       featureRegistry.destroyAll();

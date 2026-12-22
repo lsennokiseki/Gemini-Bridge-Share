@@ -49,6 +49,7 @@ const BLOCK_STATE_MAP = Object.freeze({
   ui_menu_open: FSM_STATES.WAITING_USER_IDLE,
   locked_by_send: FSM_STATES.WAITING_USER_IDLE,
   already_mentioned: FSM_STATES.ACTIVE,
+  tab_hidden: FSM_STATES.IDLE,
 });
 
 /**
@@ -65,6 +66,7 @@ export function createActivationFsm(deps) {
     chat,
     effectiveConnectorName,
     isUserTypingInComposer,
+    isPageGenerating = () => false,
     triggerActivateConnector,
     syncConnectorActiveState,
     markChatPathActivated,
@@ -154,6 +156,7 @@ export function createActivationFsm(deps) {
     Boolean(state.probingModel || state.modelLockPending || doc?.documentElement?.hasAttribute?.("data-gb-probing-model"));
 
   const isPageLoading = () => Boolean(doc?.readyState && doc.readyState !== "complete");
+  const isTabHidden = () => Boolean(doc?.hidden || doc?.visibilityState === "hidden");
 
   function hasOpenExternalUiMenu() {
     if (Date.now() - (state.lastUiMenuClickAt || 0) < 1200) return true;
@@ -192,6 +195,7 @@ export function createActivationFsm(deps) {
     if (!hasBridgeEvidence(path)) return "no_bridge_evidence";
     if (isModelLockBusy()) return "model_lock_busy";
     if (isPageLoading()) return "page_loading";
+    if (isTabHidden()) return "tab_hidden";
     if (isUserTypingInComposer?.(800)) return "user_typing";
     if (hasOpenExternalUiMenu()) return "ui_menu_open";
     const lockHolder = composerLock?.getHolder?.() || null;
@@ -256,6 +260,7 @@ export function createActivationFsm(deps) {
         return;
       }
       appendWebTrace?.("auto_activate_skip", { reason, phase: "timer" });
+      if (reason === "tab_hidden" && !state.activatingConnector) state.autoActivateAttempted = false;
       if (reason !== "not_ready" && reason !== "not_empty") endWaterfallCycle(reason);
       transition("TICK_GATE", { targetState: BLOCK_STATE_MAP[reason] || FSM_STATES.IDLE, reason, path: nowPath });
       return;
@@ -312,6 +317,11 @@ export function createActivationFsm(deps) {
       if (abortReason === "user_edited") {
         state.autoActivateAttempted = true;
         endWaterfallCycle("aborted_user_edited");
+        return { to: FSM_STATES.IDLE, reason: abortReason };
+      }
+      if (abortReason === "tab_hidden") {
+        if (!state.activatingConnector) state.autoActivateAttempted = false;
+        endWaterfallCycle("tab_hidden");
         return { to: FSM_STATES.IDLE, reason: abortReason };
       }
       const spec = TRANSIENT_BACKOFF[abortReason];
@@ -539,8 +549,10 @@ export function createActivationFsm(deps) {
 
     if (state.pendingNextTurnActivate) {
       const elapsed = Date.now() - (state.turnSendAt || 0);
+      const homeSendAge = state.pendingHomeSendAt > 0 ? Date.now() - state.pendingHomeSendAt : Infinity;
       const waitingHomeRedirect =
-        isHomeUrlPath(curPath) && state.pendingHomeSendAt > 0 && Date.now() - state.pendingHomeSendAt < 3000;
+        isHomeUrlPath(curPath) &&
+        (homeSendAge < PENDING_NEXT_TURN_TIMEOUT_MS || (Boolean(isPageGenerating?.()) && homeSendAge < 60000));
       const editorAfterSend = elapsed > 350 && !waitingHomeRedirect ? findComposerEditor(doc, pill) : null;
       const isEmptyNoChip = (ed) =>
         Boolean(ed && ed.isConnected && !hasConnectorMentionInEditor(ed, effectiveConnectorName()) && isEditorEmptyForAutoActivate(ed));
@@ -548,7 +560,7 @@ export function createActivationFsm(deps) {
         syncConnectorActiveState?.(false, { fromSend: true });
         transition("EDITOR_CLEARED_AFTER_SEND", { path: curPath });
         if (isAutoActivateChatPath(curPath)) startWaterfallCycle(curPath, "next_turn");
-      } else if (elapsed > PENDING_NEXT_TURN_TIMEOUT_MS) {
+      } else if (elapsed > PENDING_NEXT_TURN_TIMEOUT_MS && !waitingHomeRedirect) {
         const canReset = isEmptyNoChip(editorAfterSend || findComposerEditor(doc, pill));
         transition("PENDING_TURN_TIMEOUT", { path: curPath, resetAttempt: canReset });
         if (canReset && isAutoActivateChatPath(curPath)) startWaterfallCycle(curPath, "pending_turn_timeout");
@@ -604,6 +616,11 @@ export function createActivationFsm(deps) {
       if (isDestroyed()) return;
       const curPath = currentPath();
       transition("MODEL_LOCK_SETTLED", { path: curPath, didSwitch: Boolean(didSwitch) });
+      if (!state.autoActivateAttempted && !state.activatingConnector) onDomTick(curPath, null, { immediate: true });
+    },
+    onVisibilityVisible: () => {
+      if (isDestroyed() || isTabHidden()) return;
+      const curPath = currentPath();
       if (!state.autoActivateAttempted && !state.activatingConnector) onDomTick(curPath, null, { immediate: true });
     },
     onTurnSent: () => transition("TURN_SENT", { path: currentPath() }),

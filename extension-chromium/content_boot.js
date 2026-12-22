@@ -42,6 +42,7 @@
   const SKIP_KEY = "gemini_bridge_skip_web_consent";
   const CONNECTOR_NAME_KEY = "gemini_bridge_connector_name";
   const PROJECT_ALIASES_KEY = "gb_project_aliases_v1";
+  const HIDDEN_PROJECTS_KEY = "gb_hidden_projects_v1";
   const DEACTIVATED_PATHS_KEY = "gemini_bridge_deactivated_paths_v1";
   const CHAT_PROJECTS_KEY = "gemini_bridge_chat_projects_v1";
   const HOME_PROJECT_KEY = "gemini_bridge_home_project_v1";
@@ -174,6 +175,17 @@
       storageOnChangeRaw(PROJECT_ALIASES_KEY, (v) =>
         listener(v && typeof v === "object" && !Array.isArray(v) ? v : {})
       ),
+    getHiddenProjects: () =>
+      storageGetRaw(HIDDEN_PROJECTS_KEY, null).then((v) => (Array.isArray(v) ? v : null)),
+    setHiddenProjects: (value) =>
+      storageSetRaw(
+        HIDDEN_PROJECTS_KEY,
+        Array.isArray(value)
+          ? [...new Set(value.map((x) => String(x ?? "").trim()).filter(Boolean))].slice(0, 128)
+          : []
+      ),
+    onHiddenProjectsChange: (listener) =>
+      storageOnChangeRaw(HIDDEN_PROJECTS_KEY, (v) => listener(Array.isArray(v) ? v : [])),
     getDeactivatedPaths: () =>
       storageGetRaw(DEACTIVATED_PATHS_KEY, null).then((v) => (Array.isArray(v) ? v : null)),
     setDeactivatedPaths: (value) =>

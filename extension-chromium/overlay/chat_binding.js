@@ -8,6 +8,7 @@ import {
 } from "./project_matcher.js";
 
 const PROJECT_ALIASES_KEY = "gb_project_aliases_v1";
+const HIDDEN_PROJECTS_KEY = "gb_hidden_projects_v1";
 const DEACTIVATED_PATHS_KEY = "gemini_bridge_deactivated_paths_v1";
 const CHAT_PROJECTS_KEY = "gemini_bridge_chat_projects_v1";
 const HOME_PROJECT_KEY = "gemini_bridge_home_project_v1";
@@ -40,6 +41,50 @@ export function createChatBindingController(ctx) {
   const isObj = (v) => Boolean(v && typeof v === "object" && !Array.isArray(v));
   const rawAliases = readLocal(PROJECT_ALIASES_KEY, true, {});
   let projectAliases = isObj(rawAliases) ? rawAliases : {};
+  const normalizeHiddenProjectList = (raw) => {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of raw) {
+      const pid = typeof item === "string" ? item.trim() : "";
+      if (pid && !seen.has(pid)) {
+        seen.add(pid);
+        out.push(pid);
+        if (out.length >= 128) break;
+      }
+    }
+    return out;
+  };
+  let hiddenProjectSet = new Set(normalizeHiddenProjectList(readLocal(HIDDEN_PROJECTS_KEY, true, [])));
+
+  function isProjectHidden(projectId) {
+    const pid = typeof projectId === "string" ? projectId.trim() : "";
+    return pid ? hiddenProjectSet.has(pid) : false;
+  }
+
+  function getHiddenProjectIds() {
+    return [...hiddenProjectSet];
+  }
+
+  function setProjectHidden(projectId, hidden) {
+    const pid = typeof projectId === "string" ? projectId.trim() : "";
+    if (!pid) return false;
+    const nextHidden = Boolean(hidden);
+    const changed = nextHidden ? !hiddenProjectSet.has(pid) : hiddenProjectSet.has(pid);
+    if (!changed) return false;
+    if (nextHidden) hiddenProjectSet.add(pid);
+    else hiddenProjectSet.delete(pid);
+    const arr = [...hiddenProjectSet].slice(0, 128);
+    if (typeof transport.setHiddenProjects === "function") {
+      Promise.resolve(transport.setHiddenProjects(arr)).catch(() => {});
+    }
+    writeLocal(HIDDEN_PROJECTS_KEY, arr, true);
+    return true;
+  }
+
+  function toggleProjectHidden(projectId) {
+    return setProjectHidden(projectId, !isProjectHidden(projectId));
+  }
 
   function getProjectDisplayName(p) {
     if (!p) return "";
@@ -597,6 +642,21 @@ export function createChatBindingController(ctx) {
     },
   });
 
+  bindSync(transport.getHiddenProjects, transport.onHiddenProjectsChange, {
+    apply: (saved, fromEvt) => {
+      if (!fromEvt && !Array.isArray(saved)) return;
+      const list = normalizeHiddenProjectList(saved);
+      hiddenProjectSet = new Set(list);
+      writeLocal(HIDDEN_PROJECTS_KEY, list, true);
+      ctx.renderTop(); ctx.renderBottom();
+    },
+    seed: () => {
+      if (!hiddenProjectSet.size) return;
+      const seed = [...hiddenProjectSet].slice(0, 128);
+      if (typeof transport.setHiddenProjects === "function") Promise.resolve(transport.setHiddenProjects(seed)).catch(() => {});
+    },
+  });
+
   bindSync(transport.getDeactivatedPaths, transport.onDeactivatedPathsChange, {
     apply: (saved, fromEvt) => {
       if (!fromEvt && !Array.isArray(saved)) return;
@@ -662,6 +722,10 @@ export function createChatBindingController(ctx) {
   return {
     getProjectDisplayName,
     setProjectAlias,
+    isProjectHidden,
+    getHiddenProjectIds,
+    setProjectHidden,
+    toggleProjectHidden,
     getProjectColorIndex,
     normalizeDeactivatedChatPath,
     getNormalizedSessionPath,

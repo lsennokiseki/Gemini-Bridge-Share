@@ -17,15 +17,50 @@ export function createProjectSwitcherPanel(ctx) {
       "aria-label": "快速切换项目",
       style: "position:static;align-self:flex-end;min-width:220px;max-width:290px;pointer-events:auto;",
     });
-    for (const p of dash.projects) {
+    const visibleProjects = dash.projects.filter((p) => !ctx.chat.isProjectHidden?.(p.id));
+    const hiddenProjects = dash.projects.filter((p) => ctx.chat.isProjectHidden?.(p.id));
+
+    const buildProjectRow = (p, isHidden) => {
       const selected = p.id === state.selectedProjectId;
       const dispName = ctx.chat.getProjectDisplayName(p);
       const colorIdx = ctx.chat.getProjectColorIndex?.(p.id, dash.projects) ?? 0;
+      const toggleBtn = el(
+        "button",
+        {
+          type: "button",
+          class: "gb-proj-icon-btn",
+          title: isHidden ? "恢复到主列表显示" : "暂时隐藏该项目（不删本地文件，可随时恢复）",
+          "aria-label": isHidden ? `恢复 ${dispName}` : `隐藏 ${dispName}`,
+        },
+        [svgIcon(isHidden ? "eye" : "eyeOff", 13)]
+      );
+      toggleBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const curPathNow = location.pathname || "/";
+        if (isHidden) {
+          ctx.chat.setProjectHidden?.(p.id, false);
+          if (hiddenProjects.length <= 1) state.hiddenProjectsExpanded = false;
+          ctx.renderAll();
+          ctx.showToast(`已恢复「${dispName}」`);
+        } else {
+          ctx.chat.setProjectHidden?.(p.id, true);
+          if (p.id === state.selectedProjectId && isHomeUrlPath(curPathNow)) {
+            const nextVisible = dash.projects.find((x) => x.id !== p.id && !ctx.chat.isProjectHidden?.(x.id));
+            if (nextVisible) {
+              state.selectedProjectId = nextVisible.id;
+              ctx.chat.setHomeProjectId(nextVisible.id);
+              ctx.syncPolicySelection(true);
+            }
+          }
+          ctx.renderAll();
+          ctx.showToast(`已隐藏「${dispName}」（可在下方“已隐藏”中随时恢复）`);
+        }
+      });
       const pItem = el(
         "button",
         {
           type: "button",
-          class: "gb-proj-item",
+          class: isHidden ? "gb-proj-item is-hidden" : "gb-proj-item",
           role: "option",
           "aria-selected": String(selected),
           title: `${p.path || p.id}（右键可修改显示名称）`,
@@ -36,7 +71,10 @@ export function createProjectSwitcherPanel(ctx) {
             el("span", { class: "gb-proj-item-name", text: dispName }),
             p.isDefault ? el("span", { class: "gb-proj-default", text: "默认" }) : null,
           ]),
-          selected ? el("span", { class: "gb-chip-dot" }) : null,
+          el("span", { class: "gb-proj-tail" }, [
+            selected ? el("span", { class: "gb-chip-dot" }) : null,
+            el("span", { class: "gb-proj-actions" }, [toggleBtn]),
+          ]),
         ]
       );
       pItem.addEventListener("contextmenu", (ev) => {
@@ -69,7 +107,35 @@ export function createProjectSwitcherPanel(ctx) {
             : `已将当前会话绑定到「${dispName}」（下条消息生效）`
         );
       });
-      qMenu.append(pItem);
+      return pItem;
+    };
+
+    if (visibleProjects.length === 0) {
+      qMenu.append(el("div", { class: "gb-proj-empty-hint", text: "暂无显示中的工作区" }));
+    } else {
+      for (const p of visibleProjects) qMenu.append(buildProjectRow(p, false));
+    }
+
+    if (hiddenProjects.length > 0) {
+      qMenu.append(el("div", { class: "gb-proj-sep", role: "separator" }));
+      const expanded = Boolean(state.hiddenProjectsExpanded);
+      const hiddenToggle = el("button", {
+        type: "button",
+        class: "gb-proj-item gb-proj-hidden-toggle",
+        "aria-expanded": String(expanded),
+      }, [
+        el("span", { text: `已隐藏 (${hiddenProjects.length})` }),
+        el("span", { class: "gb-proj-hidden-caret", text: expanded ? "▾" : "▸" }),
+      ]);
+      hiddenToggle.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        state.hiddenProjectsExpanded = !state.hiddenProjectsExpanded;
+        ctx.renderAll();
+      });
+      qMenu.append(hiddenToggle);
+      if (expanded) {
+        for (const p of hiddenProjects) qMenu.append(buildProjectRow(p, true));
+      }
     }
     qMenu.append(el("div", { class: "gb-proj-sep", role: "separator" }));
     const openSettingsItem = el("button", { type: "button", class: "gb-proj-item" }, [

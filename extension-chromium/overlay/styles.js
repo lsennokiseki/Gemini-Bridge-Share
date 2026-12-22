@@ -106,6 +106,15 @@ export const ICON_PATHS = {
   message: [
     ["path", { d: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" }],
   ],
+  eye: [
+    ["path", { d: "M2.5 12c1-1.8 4.5-6 9.5-6s8.5 4.2 9.5 6c-1 1.8-4.5 6-9.5 6s-8.5-4.2-9.5-6Z" }],
+    ["circle", { cx: "12", cy: "12", r: "2.8" }],
+  ],
+  eyeOff: [
+    ["path", { d: "M10.6 6.2A9.8 9.8 0 0 1 12 6c5 0 8.5 4.2 9.5 6-.4.7-1.2 1.9-2.4 3" }],
+    ["path", { d: "M6.6 6.6C4.4 8 3 10.3 2.5 12c1 1.8 4.5 6 9.5 6 1.5 0 2.9-.4 4.1-1" }],
+    ["path", { d: "M3 3l18 18" }],
+  ],
 };
 
 export function svgIcon(name, size = 14, extraClass = "") {
@@ -951,8 +960,8 @@ button:disabled { cursor: not-allowed; opacity: 0.42; }
   position: absolute;
   top: calc(100% + 6px);
   left: 0;
-  min-width: 176px;
-  max-width: 260px;
+  min-width: 196px;
+  max-width: 280px;
   padding: 4px;
   border-radius: 12px;
   background: var(--bg);
@@ -1024,6 +1033,97 @@ button:disabled { cursor: not-allowed; opacity: 0.42; }
 .gb-proj-add:hover {
   background: var(--cobalt-soft);
   color: var(--cobalt-ink);
+}
+.gb-proj-tail {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 22px;
+  height: 22px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.gb-proj-tail.has-multi {
+  min-width: 46px;
+}
+.gb-proj-tail .gb-chip-dot {
+  position: absolute;
+  right: 7px;
+  top: 50%;
+  transform: translateY(-50%);
+  transition: opacity 0.12s ease;
+  pointer-events: none;
+}
+.gb-proj-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+}
+.gb-proj-item:hover .gb-proj-actions,
+.gb-proj-item:focus-within .gb-proj-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+.gb-proj-item:hover .gb-proj-tail .gb-chip-dot,
+.gb-proj-item:focus-within .gb-proj-tail .gb-chip-dot {
+  opacity: 0;
+}
+.gb-proj-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+.gb-proj-icon-btn:hover {
+  background: color-mix(in srgb, var(--ink) 10%, transparent);
+  color: var(--ink);
+}
+.gb-proj-item[aria-selected="true"] .gb-proj-icon-btn:hover {
+  background: color-mix(in srgb, var(--cobalt) 18%, transparent);
+  color: var(--cobalt-ink);
+}
+.gb-proj-item.is-hidden {
+  opacity: 0.72;
+}
+.gb-proj-item.is-hidden:hover {
+  opacity: 1;
+}
+.gb-proj-item.is-hidden .gb-proj-actions {
+  opacity: 0.55;
+  pointer-events: auto;
+}
+.gb-proj-item.is-hidden:hover .gb-proj-actions,
+.gb-proj-item.is-hidden:focus-within .gb-proj-actions {
+  opacity: 1;
+}
+.gb-proj-hidden-toggle {
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 550;
+  padding: 5px 10px;
+}
+.gb-proj-hidden-caret {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+.gb-proj-empty-hint {
+  padding: 8px 10px;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  text-align: center;
 }
 
 .gb-usage-card {
