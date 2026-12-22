@@ -1,4 +1,4 @@
-# Gemini Bridge 定制增强功能清单 (`v0.1.2-mod108`)
+# Gemini Bridge 定制增强功能清单 (`v0.1.2-mod112`)
 
 本分享包基于上游 `Sword-New-New/Gemini-Bridge` `v0.1.2`（MIT）进行深度增强，**零新增第三方 Python 依赖**，完全复用上游 `v0.1.2` 的 venv 与运行机制。
 
@@ -42,10 +42,14 @@
     - 加固 Lexical 芯片与 `<form>` 内多框优先探测、轮次/流式状态兼容（含 `/agent`）及嵌套模型文本空格解析；抽离统一模型匹配器，在官方模型改名时通过唯一尾部代号兜底匹配并自动自愈已保存的旧目标名，排障轨迹保留 `seenOptions` 便于排查；
     - 针对新版 Lexical 编辑器新增 `beforeinput` 异步删芯片阶梯与取消防回弹守卫（禁用引发状态撕裂的直接 `chip.remove()`），根治点击「已激活」后芯片滞留并反向弹回激活态的问题；
     - 统计层改为批量消费 `recentToolCalls` 配合冷启动水位线、活跃归属门禁、项目强隔离及工具/思考/折叠头节点排除（阈值 `60k / 150k`），并通过首页预发口令 + 单事务原子认领根治新会话首轮漏计与跳转竞态；前后端同步将 CJK Token 估算除数校准为 `1.1`（基于官方 256k SentencePiece 词表实测）；`dom_snapshot.json` 新增零正文采样的 `conversationDomDiag` 诊断。
+12. **工作区隐藏收纳、图标化排版与慢跳转/后台挂起保护（`mod109`–`mod112`）**
+    - 灵动岛与设置抽屉的工作区下拉菜单新增一键「隐藏/收纳」功能（跨标签页持久化同步，不删本地文件，完整保留后端权限与历史会话绑定）；隐藏项统一收入菜单底部折叠分组「已隐藏 (N)」，支持展开后直接临时切换或一键恢复，隐藏当前首页默认项目时自动顺延至首个可见项目；
+    - 操作按钮全面图标化（`eye` / `eyeOff` / `edit`）并采用悬停淡入与右侧同位蓝点叠放槽位，避免文字折行与横向错位；
+    - 首页等待跳转新会话保护扩展至 `15s`（生成中兜底 `60s`），新增后台标签页 `tab_hidden` 挂起门禁（切后台不消耗重试、切回前台自动恢复），修复带芯片属性的 Quill 误判为 Lexical 并补齐发送按钮「中断」排除。
 
 ---
 
-## 2. 后端服务增强 (`backend/gemini_bridge/`，38 个补丁模块)
+## 2. 后端服务增强 (`backend/gemini_bridge/`，39 个补丁模块)
 
 1. **多项目防串台拦截 (`project_registry.py` / `permission_scope.py` / `files.py`)**
    - 为全量文件工具补齐 `project` 参数；注册多个项目时，除 `file_access_scope` 外，省略 `project` 且传相对路径会被直接拦截；省略 `project` 调用 `file_access_scope` 时返回 `project_required` 与项目清单，避免静默泄露默认项目。
@@ -70,7 +74,12 @@
    - 托管 `project_tree.py` 支持单文件 `under` 搜索并拦截 `.git` 路径段与符号链接；Windows 下 `tree_stamp` 移除 `st_ctime_ns` 减少误报，并放宽安全 Git 子命令（范围 diff、`add`/`restore` 免 `--`、`checkout -b`/`switch --create`、`push -u`）；
    - 新增纯内存二级原子账本 `InstructionDeliveryLedger`（会话级 + 跨临时会话 600s TTL），跳过 `file_access_scope` 时由只读白名单工具自动兜底注入 `project_instructions`；命令与 Git 输出压缩补充显式 `omitted_chars` 遗漏回执与续取线索；
    - 新增脱敏环形 `ConnectionTrace` 与鉴权 `GET /healthz/trace` 端点，`scripts/diagnose.ps1` 默认打印最近 10 条连接诊断流水并支持 `-CheckTools`；`store/metrics.py` 与 `store/sessions.py` 扩展 `recentToolCalls` 批量返回及 `/__pending__/*` 预发口令原子认领合并。
-10. **可选增强与平滑降级**
+10. **同会话 FIFO 并发串行、增量命令日志、搜索加速与启动自愈（`session_concurrency.py` / `command_runtime.py` / `project_tree.py` / `project_edit.py` / `code_outline.py` / `run_tunnel_hidden.ps1` / `diagnose.ps1`）**
+    - 新增纯内存叶锁 `SessionConcurrencyGuard`：同一会话内已放行的并发写操作与 `run_command` 自动按到达顺序 FIFO 排队逐条执行，不再误弹并发审批弹窗打扰，只读/控制类动作与跨会话零等待并发；
+    - Windows 子进程补齐 `CREATE_NO_WINDOW` 消除控制台闪黑框；`command_status` 默认 `incremental=True` 增量回传新增输出（支持 `incremental=False` 回看全量尾部），`compact=True` 结束态摘要零重复；命令环境白名单放行 `GITHUB_TOKEN`/`GH_TOKEN` 并纳入脱敏兜底；
+    - `search_files` 新增 91 项二进制扩展名跳过、4 MiB 前置短路、整文件字节预检与非 Git 目录跳过 `git ls-files`；`read_project_files` 补齐 `symbol`/`__outline__` 批内同文件缓存与 120 KB 整批载荷预算护栏；修复 `code_outline.py` JS 正则字面量词法解析；
+    - `run_tunnel_hidden.ps1` 固定隧道显式 `--protocol http2` 并在启动假死或 `/healthz` 未就绪时最多自动重试 3 次（失败弹出气泡提醒）；`diagnose.ps1` 新增 `-Snapshot` 单屏排障快照诊断。
+11. **可选增强与平滑降级**
    - `native_host.py` 的 `projects.pick` 使用标准库 `tkinter`，若环境缺少 Tk 会自动提示手动粘贴路径，不影响服务运行。
    - `service.py` 自动探测 `rtk`，未安装时静默跳过。
    - `antigravity_sessions.py` 为可选功能（读取本机 Antigravity 会话库）；未安装 Antigravity 不影响服务启动与其他工具正常使用。
@@ -79,6 +88,10 @@
 
 ## 3. 近期版本变更日志
 
+- **后端与运维综合优化（2026-12-23，基于 `v0.1.2-mod112`）**：新增 `session_concurrency.py` 实现同会话已放行变更调用纯内存 FIFO 排队串行（消除并发审批弹窗打扰）；Windows 补齐 `CREATE_NO_WINDOW` 消除闪黑框；`command_status` 改为默认增量日志回传并支持 `compact=True` 结束态零重复摘要；`search_files` 增加二进制扩展名跳过、4 MiB 短路与整文件字节预检加速；`read_project_files` 补齐批内同文件符号缓存与 120 KB 载荷预算护栏；修复 `code_outline.py` JS 正则词法解析；命令环境放行 `GITHUB_TOKEN`/`GH_TOKEN` 并加脱敏兜底；固定隧道显式 `--protocol http2` 并加固启动假死 3 次自动重试，`diagnose.ps1` 新增 `-Snapshot` 单屏快照诊断。
+- **`v0.1.2-mod112`（2026-12-22）**：修复首页展开「已隐藏」工作区后点击隐藏项目无法切回的问题，隐藏当前首页默认项目时自动顺延至首个可见项目。
+- **`v0.1.2-mod111`（2026-12-22）**：首页慢跳转保护扩展至 `15s`（生成中兜底 `60s`）防止抢跑自动挂载，新增后台标签 `tab_hidden` 挂起与切回前台自动恢复；修复带芯片属性的 Quill 误判为 Lexical 并补齐发送按钮「中断」排除。
+- **`v0.1.2-mod109`–`mod110`（2026-12-21）**：新增网页端工作区「隐藏/收纳」功能（跨标签页持久化、保留权限与历史绑定，统一折叠至底部「已隐藏」分组），并将菜单操作按钮升级为悬停淡入图标与同位蓝点叠放槽位。
 - **`v0.1.2-mod108`（2026-12-19）**：基于官方 Gemini/Gemma 256k SentencePiece 词表实测校准前后端 Token 估算公式（`usage_metrics.py`、`overlay/features/context_meter.js`），将 CJK 除数由 `1.4` 同步调整为 `1.1`（非 CJK 保持 `3.8`），显著收敛中文技术文档与混合源码的估算偏差。
 - **`v0.1.2-mod107`（2026-12-19）**：修复新版 React + Base-UI + Lexical 页面点击「已激活」取消后芯片未被删除并立即弹回「已激活」的问题——新增引擎适配的 `beforeinput` 异步删芯片阶梯与诚实复检，禁用 Lexical 直接 `chip.remove()`，并增加 1000 ms 取消防回弹守卫与 `deactivate_diag` 诊断轨迹。
 - **`v0.1.2-mod106`（2026-12-19）**：首页预发口令治本与原子认领（`store/sessions.py`、`native_host.py`、`chat_binding.js`、`activation_fsm.js`），消除新会话首轮无口令竞态；补充 `[data-test-id="model-response"] [aria-busy="true"]` 流式检测与任务折叠头噪声排除。
