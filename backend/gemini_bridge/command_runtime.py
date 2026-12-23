@@ -431,7 +431,7 @@ def register_commands(ctx):
                           cwd: str = ".", timeout_seconds: Annotated[float, Field(gt=0, le=300)] = 60,
                           background: bool = False, project: str | None = None,
                           worktree: str | None = None, compact: bool = False) -> CommandResult:
-        """Run an owner-approved local shell command in a local project directory (在本机项目目录运行终端命令、测试或构建脚本，需本机确认). The working directory is project-scoped; commands use the local OS account. On Windows, commands run in PowerShell (`pwsh` 7 when available, else Windows PowerShell 5.1)—avoid bash-only flags/heredocs (`head -n`, `rm -rf`, `grep`, `<<'EOF'`), and prefer `;` over `&&`/`||` unless sure PowerShell 7 is active. Keep `command` concise (hard limit 12,000 chars); for long or multi-line scripts, write a `.py`/`.ps1` file with `write_file` first and execute it instead of embedding large code inline. Use regular file and Git tools for those operations. For commands likely to run longer than ~20-30s (or dev servers), prefer background=true and wait in slices via command_status(job_id, wait_seconds=20). If a foreground call outlives the wait, use command_status or stop_command with job_id. Set compact=true for noisy test/build runs to return framework-aware high-signal output."""
+        """Run an owner-approved command in a local project dir. Windows uses PowerShell (pwsh 7 or 5.1); avoid bash-only flags/heredocs and use ; over &&/||. Hard limit 12,000 chars—write long scripts to a file first and execute it. Use file/Git tools instead when applicable. For commands >20-30s or servers, use background=true + command_status(job_id, wait_seconds=20). Set compact=true for noisy test/build runs."""
         cid, scope, _ = ctx.current_call()
         return await jobs.run(command, Path(scope.targets[0]), cid, scope.project, timeout_seconds, background,
                               bind_job=getattr(ctx.mcp.permissions, "bind_job", None), compact=compact)
@@ -444,7 +444,7 @@ def register_commands(ctx):
         compact: bool = False,
         incremental: bool = True,
     ) -> CommandResult:
-        """Read new stdout and stderr since the previous status read (incremental by default), plus status and exit code. Pass incremental=false to re-read the full tail buffer, or wait_seconds (0..20) to wait up to that long for a running job to finish."""
+        """Read incremental stdout/stderr, status, and exit code for a command job. Set incremental=false for full tail, or wait_seconds (0..20) to wait for exit."""
         cid, _, _ = ctx.current_call()
         job = jobs.lookup(job_id, cid)
         if wait_seconds > 0 and not job.done.is_set():

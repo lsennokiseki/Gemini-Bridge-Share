@@ -64,7 +64,7 @@ class ProtectedMCP(FastMCP):
             props = dict(tool.inputSchema.get("properties", {}))
             props["session_id"] = {
                 "type": "string",
-                "description": "Optional chat session ticket (GB-XXXX-XXXX-XXXX) when present in user message.",
+                "description": "Session ticket (GB-XXXX-XXXX-XXXX).",
             }
             tool.inputSchema = {**tool.inputSchema, "properties": props}
             if tool.outputSchema:
@@ -262,11 +262,15 @@ class Permissions(ApprovalWorkerMixin):
             data = dict(raw if result.structuredContent is None else result.structuredContent)
             data.update(extra)
             result.structuredContent = data
-            result.content = [types.TextContent(type="text", text=json.dumps(data, ensure_ascii=False))]
+            result.content = [
+                types.TextContent(type="text", text=json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+            ]
         else:
             if result.structuredContent is not None:
                 result.structuredContent.update(extra)
-            result.content.append(types.TextContent(type="text", text=json.dumps(extra, ensure_ascii=False)))
+            result.content.append(
+                types.TextContent(type="text", text=json.dumps(extra, ensure_ascii=False, separators=(",", ":")))
+            )
         return result
 
     def owner_interruption(self, db, cid, tool, scope, session, *, deferred=False):
@@ -286,7 +290,7 @@ class Permissions(ApprovalWorkerMixin):
             )
         return types.CallToolResult(
             structuredContent=data,
-            content=[types.TextContent(type="text", text=json.dumps(data, ensure_ascii=False))],
+            content=[types.TextContent(type="text", text=json.dumps(data, ensure_ascii=False, separators=(",", ":")))],
         )
 
     async def call(self, cid, name, arguments):
@@ -481,7 +485,12 @@ class Permissions(ApprovalWorkerMixin):
                 trace["status"] = "pending"
                 trace["result_summary"] = receipt
                 res = types.CallToolResult(
-                    content=[types.TextContent(type="text", text=json.dumps(receipt, ensure_ascii=False))],
+                    content=[
+                        types.TextContent(
+                            type="text",
+                            text=json.dumps(receipt, ensure_ascii=False, separators=(",", ":")),
+                        )
+                    ],
                     structuredContent=receipt,
                 )
                 final_result = res

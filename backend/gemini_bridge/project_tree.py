@@ -308,5 +308,5 @@ def add_search(mcp, projects):
                            case_sensitive: bool=False, include_ignored: bool=False,
                            offset: Annotated[int, Field(ge=0)]=0, limit: Annotated[int, Field(ge=1,le=120)]=40,
                            project: str | None=None, worktree: str | None=None) -> dict:
-        """Search files or code text in a local project checkout including untracked files (在本机项目/本地代码里按文件名或关键词搜索，优先于云端工作区). Name mode matches substring or glob (including binary art/music names); text mode finds literal UTF-8 lines up to 4 MiB/file. Filter by under (a directory or a single file path) and glob. Without Git or outside a repository, walks the project using local .gitignore rules. Set include_ignored=true to also scan ignored outputs. Never follows symlinks."""
+        """Search file names or literal UTF-8 text (<=4 MiB/file) including untracked files. Filter by under and glob; respects .gitignore outside Git (include_ignored=true overrides). Never follows symlinks."""
         return await asyncio.to_thread(search, projects,project,worktree,mode,query,under,glob,case_sensitive,include_ignored,offset,limit)

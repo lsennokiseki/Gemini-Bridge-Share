@@ -529,7 +529,7 @@ def add_edit_tools(mcp, projects, *, state_dir=None):
                          max_lines: Annotated[int, Field(ge=1, le=400)] = 100,
                          symbol: Annotated[str | None, Field(max_length=160)] = None,
                          project: str | None = None, worktree: str | None = None) -> dict:
-        """Read numbered lines (1-based) of a local UTF-8 source/project file (按行号读取本机项目代码/文本文件). Returns exact text, next_line and whole-file sha256 for apply_patch. Pass symbol="__outline__" for a file symbol/heading outline, or a symbol name to jump directly to its definition."""
+        """Read numbered UTF-8 lines (1-based) with whole-file sha256 for apply_patch. Pass symbol='__outline__' for an outline or a symbol name to jump to its definition."""
         return await asyncio.to_thread(_read_lines_sync, path, start_line, max_lines, symbol, project, worktree)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
@@ -537,7 +537,7 @@ def add_edit_tools(mcp, projects, *, state_dir=None):
         files: Annotated[list[FilePage], Field(min_length=1, max_length=12)],
         project: str | None = None, worktree: str | None = None,
     ) -> dict:
-        """Batch-read up to 12 local project UTF-8 file ranges, symbols, or outlines in one call (批量读取本机项目多个代码/文本文件、指定符号或大纲). Pass optional `symbol` (e.g. 'Class.method', function/heading name, or '__outline__') on any item for targeted evidence without reading whole files. Each result includes its full-file sha256 for apply_patch, numbered range and next_line. A shared batch payload budget applies; failed or budget-deferred items are reported separately without losing other results."""
+        """Batch-read up to 12 UTF-8 file ranges, symbols, or outlines in one call. Pass optional symbol ('Class.method', name, or '__outline__') per item. Returns full-file sha256, range, and next_line; failed/deferred items reported separately."""
         return await asyncio.to_thread(_read_batch, projects, files, project, worktree)
 
     def _apply_patch_sync(path: str, expected_sha256: str, edits: list[Edit],
@@ -565,5 +565,5 @@ def add_edit_tools(mcp, projects, *, state_dir=None):
                           edits: Annotated[list[Edit], Field(min_length=1, max_length=24)],
                           dry_run: bool = False, check_syntax: bool = False,
                           project: str | None = None, worktree: str | None = None) -> dict:
-        """Edit an existing local project file by replacing exact old_text with new_text (精准修改本机代码/项目文件，优先使用，会弹出本机 Diff 审批); all edits refer to the original. Rejects stale hashes, ambiguous or overlapping matches. Optional start_line disambiguates; dry_run previews the unified diff; check_syntax=true runs an in-memory .py/.json syntax check before writing."""
+        """Replace exact old_text with new_text in an existing file (rejects stale hashes/ambiguity). start_line disambiguates; dry_run previews diff; check_syntax=true validates .py/.json."""
         return await asyncio.to_thread(_apply_patch_sync, path, expected_sha256, edits, dry_run, check_syntax, project, worktree)

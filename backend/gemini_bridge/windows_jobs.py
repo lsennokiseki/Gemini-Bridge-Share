@@ -107,8 +107,12 @@ def powershell_job(command):
         "if (!$? -or $LASTEXITCODE -ne 0) { [Console]::Error.WriteLine('Cannot supervise PowerShell.'); exit 125 }\n"
         "[Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
         f"$source = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{payload}'))\n"
+        "$global:LASTEXITCODE = 0\n"
         ". ([ScriptBlock]::Create($source))\n"
-        "if (!$?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }"
+        "$__gb_ok = $?\n"
+        "$__gb_code = $LASTEXITCODE\n"
+        "if (!$__gb_ok) { if ($__gb_code -and $__gb_code -ne 0) { exit $__gb_code }; exit 1 }\n"
+        "if ($__gb_code -and $__gb_code -ne 0) { exit $__gb_code }"
     )
     argv = [binary, "-NoProfile", "-NonInteractive", "-InputFormat", "None", "-Command", script]
     if os.path.basename(binary).casefold() == "pwsh.exe":

@@ -333,7 +333,7 @@ class Resolver:
                     validate_write_no_redactions(paths[0], a["content"], overwrite=bool(a.get("overwrite")))
                 detail = f"写入 {len(a['content'])} 个{a['encoding']}字符，允许覆盖={a['overwrite']}。"
         elif action in ("git_read", "git_exec"):
-            checkout = self.projects.file_path(a["repo_path"])
+            checkout = self.projects.file_path(a["repo_path"], project=a.get("project"))
             project_roots = self.project_roots(checkouts)
             project = self.owner(checkout, project_roots)
             self.projects.select(project, str(checkout), checkouts=checkouts)

@@ -79,6 +79,23 @@ class InstructionDeliveryLedger:
         self._clock = clock
         self._sessions: OrderedDict[tuple[str, str, str], dict] = OrderedDict()
         self._ttls: OrderedDict[tuple[str, str, str], dict] = OrderedDict()
+        self._inflight_scopes: dict[tuple[str, str], int] = {}
+
+    def begin_scope_call(self, cid: str, session_token: str | None, project: str) -> tuple[str, str]:
+        key = (session_token or f"cid:{cid}", project)
+        with self._lock:
+            self._inflight_scopes[key] = self._inflight_scopes.get(key, 0) + 1
+        return key
+
+    def end_scope_call(self, key: tuple[str, str] | None) -> None:
+        if key is None:
+            return
+        with self._lock:
+            cur = self._inflight_scopes.get(key, 0)
+            if cur <= 1:
+                self._inflight_scopes.pop(key, None)
+            else:
+                self._inflight_scopes[key] = cur - 1
 
     def try_claim(
         self,
@@ -89,6 +106,7 @@ class InstructionDeliveryLedger:
         content_hash: str,
         *,
         is_scope_call: bool = False,
+        truncated: bool = False,
     ) -> ClaimToken | None:
         canon = _canon_checkout(checkout)
         session_key = (session_token, project, canon) if session_token else None
@@ -98,9 +116,17 @@ class InstructionDeliveryLedger:
         with self._lock:
             if is_scope_call:
                 if session_key is not None:
-                    _lru_set(self._sessions, session_key, {"hash": content_hash, "skipped": 0, "mono": now})
+                    _lru_set(
+                        self._sessions,
+                        session_key,
+                        {"hash": content_hash, "skipped": 0, "mono": now, "truncated": bool(truncated)},
+                    )
                 if self._ttl_sec > 0:
                     _lru_set(self._ttls, ttl_key, {"hash": content_hash, "expires_at": now + self._ttl_sec, "skipped": 0})
+                return None
+
+            inflight_key = (session_token or f"cid:{cid}", project)
+            if self._inflight_scopes.get(inflight_key, 0) > 0:
                 return None
 
             ttl_entry = self._ttls.get(ttl_key) if self._ttl_sec > 0 else None
@@ -128,7 +154,11 @@ class InstructionDeliveryLedger:
             prev_ttl = dict(self._ttls[ttl_key]) if (self._ttl_sec > 0 and ttl_key in self._ttls) else _MISSING
 
             if session_key is not None:
-                _lru_set(self._sessions, session_key, {"hash": content_hash, "skipped": 0, "mono": now})
+                _lru_set(
+                    self._sessions,
+                    session_key,
+                    {"hash": content_hash, "skipped": 0, "mono": now, "truncated": bool(truncated)},
+                )
             if self._ttl_sec > 0:
                 _lru_set(self._ttls, ttl_key, {"hash": content_hash, "expires_at": now + self._ttl_sec, "skipped": 0})
             return ClaimToken(
@@ -137,6 +167,51 @@ class InstructionDeliveryLedger:
                 ttl_key=ttl_key if self._ttl_sec > 0 else None,
                 prev_ttl=prev_ttl,
             )
+
+    def claim_scope(
+        self,
+        cid: str,
+        session_token: str | None,
+        project: str,
+        checkout: object,
+        content_hash: str,
+        *,
+        truncated: bool = False,
+    ) -> bool:
+        """Record a file_access_scope delivery; return True only for Tier-1 repeat delivery."""
+        canon = _canon_checkout(checkout)
+        session_key = (session_token, project, canon) if session_token else None
+        ttl_key = (cid, project, canon)
+        now = self._clock()
+
+        with self._lock:
+            ttl_entry = self._ttls.get(ttl_key) if self._ttl_sec > 0 else None
+            if session_key is not None:
+                sess_entry = self._sessions.get(session_key)
+                ttl_hash_conflict = ttl_entry is not None and ttl_entry["hash"] != content_hash
+                if (
+                    sess_entry is not None
+                    and sess_entry["hash"] == content_hash
+                    and not ttl_hash_conflict
+                    and sess_entry["skipped"] < self._throttle_skips
+                    and not sess_entry.get("truncated", False)
+                ):
+                    sess_entry["skipped"] += 1
+                    self._sessions.move_to_end(session_key)
+                    if ttl_entry is not None and ttl_entry["hash"] == content_hash and ttl_entry["expires_at"] > now:
+                        ttl_entry["skipped"] += 1
+                        self._ttls.move_to_end(ttl_key)
+                    return True
+
+            if session_key is not None:
+                _lru_set(
+                    self._sessions,
+                    session_key,
+                    {"hash": content_hash, "skipped": 0, "mono": now, "truncated": bool(truncated)},
+                )
+            if self._ttl_sec > 0:
+                _lru_set(self._ttls, ttl_key, {"hash": content_hash, "expires_at": now + self._ttl_sec, "skipped": 0})
+            return False
 
     def rollback(self, token: ClaimToken | None) -> None:
         if token is None:

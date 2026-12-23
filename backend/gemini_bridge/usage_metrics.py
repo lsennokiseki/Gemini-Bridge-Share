@@ -27,7 +27,7 @@ def measure_args_payload(args: Any) -> tuple[int, int]:
     if args is None:
         return 0, 0
     try:
-        raw = json.dumps(args, ensure_ascii=False, default=str)
+        raw = json.dumps(args, ensure_ascii=False, separators=(",", ":"), default=str)
         return len(raw), estimate_tokens(raw)
     except Exception:
         return 0, 0
@@ -62,11 +62,11 @@ def measure_result_payload(result: Any) -> tuple[int, int]:
         return 0, 0
     try:
         if isinstance(result, (dict, list)):
-            raw = json.dumps(result, ensure_ascii=False, default=str)
+            raw = json.dumps(result, ensure_ascii=False, separators=(",", ":"), default=str)
             return len(raw), estimate_tokens(raw)
         sc = getattr(result, "structuredContent", None)
         if sc is not None and (not isinstance(sc, dict) or len(sc) > 0):
-            raw = json.dumps(sc, ensure_ascii=False, default=str)
+            raw = json.dumps(sc, ensure_ascii=False, separators=(",", ":"), default=str)
             return len(raw), estimate_tokens(raw)
         content = getattr(result, "content", None)
         if isinstance(content, (list, tuple)):

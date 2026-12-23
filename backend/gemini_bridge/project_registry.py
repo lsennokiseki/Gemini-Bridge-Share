@@ -315,14 +315,22 @@ class Projects:
         else:
             head, branch, changes, trees = None, None, [], {}
         bundle = self.collect_instruction_bundle(path, spec, max_chars_per_file=12000, max_total_chars=None)
-        return {"project": name, "registered_projects": list(self.config["projects"]),
-                "checkout": str(path), "default_checkout": spec["root"], "branch": branch, "head": head,
-                "changes": changes[:80], "change_count": len(changes),
-                "worktrees": [{"path": str(p), "branch": b} for p, b in list(trees.items())[:64]],
-                "worktree_count": len(trees),
-                "instructions": bundle["paths"],
-                "instruction_contents": [{"path": x["path"], "content": x["content"]} for x in bundle["items"]],
-                "project_hints": _collect_project_hints(path),
-                "tasks": {k: {"timeout_seconds": v["timeout"]} for k, v in spec["tasks"].items()},
-                "path_rule": "read_lines/apply_patch use this checkout for relative paths. "
-                             "Pass the same explicit worktree to each project tool; selection is not shared."}
+        info = {
+            "project": name,
+            "registered_projects": list(self.config["projects"]),
+            "checkout": str(path),
+            "default_checkout": spec["root"],
+            "branch": branch,
+            "head": head,
+            "changes": changes[:80],
+            "change_count": len(changes),
+            "worktree_count": len(trees),
+            "instructions": bundle["paths"],
+            "instruction_contents": [{"path": x["path"], "content": x["content"]} for x in bundle["items"]],
+            "project_hints": _collect_project_hints(path),
+        }
+        if len(trees) > 1:
+            info["worktrees"] = [{"path": str(p), "branch": b} for p, b in list(trees.items())[:64]]
+        if spec["tasks"]:
+            info["tasks"] = {k: {"timeout_seconds": v["timeout"]} for k, v in spec["tasks"].items()}
+        return info

@@ -68,7 +68,7 @@ def add_handoff_tools(mcp, projects, *, state_dir: Path | str | None = None) -> 
         risks: Annotated[list[str] | None, Field(max_length=10)] = None,
         report_path: Annotated[str | None, Field(max_length=240)] = None,
     ) -> dict:
-        """Save, read, list, or close a concise cross-conversation project handoff checkpoint (跨对话项目断点交接单；仅在用户明确需要切换/续接长任务或显式要求保存交接时使用). Always pass explicit `project` in multi-project setups."""
+        """Save, read, list, or close a cross-chat project handoff checkpoint. NEVER call action='list' or 'read' when file_access_scope reports active_handoffs: 0. Only use when the user explicitly asks to save/resume/list a cross-chat handoff. Always pass explicit `project`."""
         cid, scope, _ = mcp.permissions.current_call()
         target_project = scope.project
         store = mcp.permissions.store

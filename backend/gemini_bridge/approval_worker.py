@@ -26,6 +26,28 @@ last_call_id_box = contextvars.ContextVar("bridge_last_call_id_box", default=Non
 logger = logging.getLogger(__name__)
 
 
+def _compact_call_result(tool, raw) -> types.CallToolResult:
+    """Re-encode dict TextContent as compact JSON while preserving output validation and non-dict blocks."""
+    converted = tool.fn_metadata.convert_result(raw)
+    if isinstance(converted, types.CallToolResult):
+        return converted
+    blocks, data = converted if isinstance(converted, tuple) else (converted, None)
+    if (
+        isinstance(raw, dict)
+        and isinstance(blocks, list)
+        and len(blocks) == 1
+        and isinstance(blocks[0], types.TextContent)
+    ):
+        compact_text = json.dumps(
+            data if data is not None else raw,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            default=str,
+        )
+        blocks = [types.TextContent(type="text", text=compact_text)]
+    return types.CallToolResult(content=blocks, structuredContent=data)
+
+
 class ApprovalWorkerMixin:
     def bind_job(self, stop, state):
         call_id, approval_id, cid = executing_job.get()
@@ -131,10 +153,13 @@ class ApprovalWorkerMixin:
             try:
                 hint = self.store.get_active_handoff_hint(target_project)
                 if hint:
+                    raw["active_handoffs"] = 1
                     raw["handoff_hint"] = {
                         **hint,
-                        "note": "仅当用户明确要求继续历史任务时，再调用 project_handoff(action='read', project=...) 读取详情；全新无关任务请忽略。",
+                        "note": "仅当用户明确要求续接历史任务时调用 project_handoff(action='read', project=...)。",
                     }
+                else:
+                    raw["active_handoffs"] = 0
             except Exception:
                 logger.exception("Could not query active handoff hint")
             jobs = getattr(self.mcp, "command_jobs", None)
@@ -179,15 +204,30 @@ class ApprovalWorkerMixin:
             return None
         session_token = session.get("token") if isinstance(session, dict) else None
         is_scope_call = name == "file_access_scope"
+        if is_scope_call:
+            already_delivered = ledger.claim_scope(
+                cid,
+                session_token,
+                scope.project,
+                checkout,
+                bundle["content_hash"],
+                truncated=False,
+            )
+            if already_delivered and "instruction_contents" in raw:
+                raw.pop("instruction_contents", None)
+                raw["instructions_already_delivered"] = True
+            return None
+        any_truncated = any(bool(item.get("truncated")) for item in bundle["items"])
         claim = ledger.try_claim(
             cid,
             session_token,
             scope.project,
             checkout,
             bundle["content_hash"],
-            is_scope_call=is_scope_call,
+            is_scope_call=False,
+            truncated=any_truncated,
         )
-        if not is_scope_call and claim is not None:
+        if claim is not None:
             raw["project_instructions"] = bundle["items"]
         return claim
 
@@ -218,36 +258,40 @@ class ApprovalWorkerMixin:
             plugin_tool and plugin_tool.protects_publish
         )
         publish_token = before_publish.set(validate_publish if publishes else None)
+        ledger = getattr(self, "instruction_ledger", None)
+        scope_inflight_key = None
+        if name == "file_access_scope" and ledger is not None and scope.project:
+            session_token = session.get("token") if isinstance(session, dict) else None
+            scope_inflight_key = ledger.begin_scope_call(cid, session_token, scope.project)
         try:
-            raw = await tool.run(args)
-        finally:
-            before_publish.reset(publish_token)
-            current_session.reset(sess_ctx)
-            active_call.reset(context)
-        if name == "file_access_scope":
-            await asyncio.to_thread(self._enrich_file_access_scope_sync, cid, raw)
-        if name == "run_task":
-            await asyncio.to_thread(self.remember_handle, raw["job_id"], "task", cid, scope)
-        if plugin_tool and plugin_tool.on_result:
-            sess_ctx2 = current_session.set(session)
             try:
-                await asyncio.to_thread(plugin_tool.on_result, self, cid, name, scope, raw)
+                raw = await tool.run(args)
             finally:
-                current_session.reset(sess_ctx2)
-        if self.file_cards is not None and isinstance(raw, dict):
-            active_sess = session if session is not None else current_session.get()
-            await asyncio.to_thread(self.file_cards.publish, name, raw, active_sess)
-        is_inline = executing_job.get()[1] is None
-        inst_claim = await asyncio.to_thread(
-            self._maybe_attach_instructions, cid, name, scope, raw, session, is_inline=is_inline
-        )
+                before_publish.reset(publish_token)
+                current_session.reset(sess_ctx)
+                active_call.reset(context)
+            if name == "file_access_scope":
+                await asyncio.to_thread(self._enrich_file_access_scope_sync, cid, raw)
+            if name == "run_task":
+                await asyncio.to_thread(self.remember_handle, raw["job_id"], "task", cid, scope)
+            if plugin_tool and plugin_tool.on_result:
+                sess_ctx2 = current_session.set(session)
+                try:
+                    await asyncio.to_thread(plugin_tool.on_result, self, cid, name, scope, raw)
+                finally:
+                    current_session.reset(sess_ctx2)
+            if self.file_cards is not None and isinstance(raw, dict):
+                active_sess = session if session is not None else current_session.get()
+                await asyncio.to_thread(self.file_cards.publish, name, raw, active_sess)
+            is_inline = executing_job.get()[1] is None
+            inst_claim = await asyncio.to_thread(
+                self._maybe_attach_instructions, cid, name, scope, raw, session, is_inline=is_inline
+            )
+        finally:
+            if scope_inflight_key is not None and ledger is not None:
+                ledger.end_scope_call(scope_inflight_key)
         try:
-            converted = tool.fn_metadata.convert_result(raw)
-            if isinstance(converted, types.CallToolResult):
-                result = converted
-            else:
-                blocks, data = converted if isinstance(converted, tuple) else (converted, None)
-                result = types.CallToolResult(content=blocks, structuredContent=data)
+            result = _compact_call_result(tool, raw)
             if is_inline:
                 notes = await asyncio.to_thread(
                     self.store.claim_pending_notes,
@@ -281,7 +325,10 @@ class ApprovalWorkerMixin:
                 reply["result"] = original.structuredContent
                 if original.structuredContent and original.structuredContent.get("interrupted_by_owner"):
                     reply["interrupted_by_owner"] = True
-                receipt = types.TextContent(type="text", text=json.dumps(reply, ensure_ascii=False))
+                receipt = types.TextContent(
+                    type="text",
+                    text=json.dumps(reply, ensure_ascii=False, separators=(",", ":")),
+                )
                 return types.CallToolResult(
                     content=[receipt, *original.content], structuredContent=reply
                 )

@@ -385,10 +385,7 @@ def add_antigravity_tools(mcp) -> None:
         limit: int = 15,
         include_subagents: bool = False,
     ) -> dict:
-        """Search local Antigravity conversation sessions by title, workspace, or keyword.
-
-        Leave `query` empty to list the most recently modified Antigravity sessions.
-        """
+        """ONLY call when the user explicitly mentions Antigravity / 反重力 sessions. NEVER call proactively on project startup or general requests. Search local Antigravity sessions by title, workspace, or keyword (empty query lists recent)."""
         return search_sessions_data(
             query=query,
             workspace=workspace,
@@ -404,10 +401,7 @@ def add_antigravity_tools(mcp) -> None:
         include_artifacts: bool = True,
         max_chars_per_message: int = 1800,
     ) -> dict:
-        """Read user/assistant messages and markdown artifacts from an Antigravity session.
-
-        Call `search_antigravity_sessions` first to obtain the `conversation_id`.
-        """
+        """ONLY call after search_antigravity_sessions when the user explicitly asked about an Antigravity session. Reads messages and markdown artifacts by conversation_id."""
         return read_session_data(
             conversation_id=conversation_id,
             max_messages=max_messages,

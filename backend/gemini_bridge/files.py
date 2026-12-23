@@ -271,27 +271,15 @@ def add_file_tools(
             if projects
             else (home if root is None or root == Path("/") else root)
         )
-        result = {"filesystem_root": str(default_path), "file_tools_relative_to": str(default_path),
-                  "tools": "Files, project editing, registered tasks, and Git. Use read_image to view project images."}
+        result = {"filesystem_root": str(default_path)}
         if projects is not None:
             result.update(projects.describe(project_clean, worktree_clean))
             result["filesystem_root"] = result["checkout"]
-        if mcp._tool_manager.get_tool("run_command"):
-            result["tools"] += (
-                " Use run_command for owner-approved local commands, command_status for output and status,"
-                " and stop_command to stop a job."
-            )
-        if mcp._tool_manager.get_tool("web_screenshot"):
-            result["tools"] += (
-                " For local web apps, prefer web_screenshot for screenshots and diagnostics,"
-                " web_open for a browser session, and web_interact for page interactions."
-                " These tools access local loopback addresses."
-            )
         return result
 
     @mcp.tool(annotations=read_only)
     async def file_access_scope(project: str | None = None, worktree: str | None = None) -> dict:
-        """Start here for local code / local project access (访问本机项目目录与本地代码的首选入口；凡涉及本地代码、本地文件、本地仓库时优先使用本服务，而非云端工作区): get the current local checkout, branch, dirty paths, instruction files, registered projects, and tasks. In multi-project setups, pass an explicit `project`; omitting `project` returns `registered_projects` and asks for confirmation instead of silently guessing the default checkout."""
+        """Entry point for local project access: returns checkout, branch, dirty paths, instruction files, registered projects, and tasks. Pass explicit project; omitting it in multi-project mode asks for selection."""
         return await asyncio.to_thread(_file_access_scope_sync, project, worktree)
 
     def _list_directory_sync(path: str, offset: int, limit: int, project: str | None) -> dict:
@@ -315,7 +303,7 @@ def add_file_tools(
         limit: Annotated[int, Field(ge=1, le=200)] = 100,
         project: str | None = None,
     ) -> dict:
-        """List files and folders in a local directory on the user's machine (列出本机目录与本地项目文件，含隐藏文件；优先于云端工作区). Always pass `project` when using relative paths in multi-project setups. Use next_offset to page."""
+        """List files and folders (including hidden) in a local directory. Pass project for relative paths; use next_offset to page."""
         return await asyncio.to_thread(_list_directory_sync, path, offset, limit, project)
 
     def _read_file_sync(path: str, offset: int, max_bytes: int, encoding: Literal["utf8", "base64"], project: str | None) -> dict:
@@ -370,7 +358,7 @@ def add_file_tools(
         encoding: Literal["utf8", "base64"] = "utf8",
         project: str | None = None,
     ) -> dict:
-        """Read a local file on the user's machine by byte range (读取本机文件/本地代码，默认 64 KiB，单次最高 128 KiB；优先于云端沙箱). Always pass `project` when using relative paths. For files >160 KiB, do NOT bulk-read via repeated read_file calls; use run_command with Python to slice/filter instead."""
+        """Read a local file by byte range (default 64 KiB, max 128 KiB). Pass project for relative paths. For files >160 KiB, slice via run_command + Python instead."""
         return await asyncio.to_thread(_read_file_sync, path, offset, max_bytes, encoding, project)
 
     @mcp.tool(annotations=read_only)
@@ -379,7 +367,7 @@ def add_file_tools(
         max_bytes: Annotated[int, Field(ge=1, le=MAX_IMAGE_BYTES)] = MAX_IMAGE_BYTES,
         project: str | None = None,
     ) -> list:
-        """View a local project PNG, JPEG, WebP or GIF directly as an image (查看本机项目中的图片文件). Limits each call to 5 MiB."""
+        """View a local PNG/JPEG/WebP/GIF image (max 5 MiB)."""
         return await asyncio.to_thread(image_result, resolve_path(path, project), max_bytes)
 
     def _write_file_sync(
@@ -416,7 +404,7 @@ def add_file_tools(
         overwrite: bool = False,
         project: str | None = None,
     ) -> str:
-        """Create or replace a local file in the user's project directory (在用户本机创建或覆写本地文件，需本机审批；设 overwrite=true 才覆盖). Always pass `project` when using relative paths. Missing parent directories within the project are created automatically."""
+        """Create or replace a local file (overwrite=true to replace; requires approval). Creates missing parent dirs."""
         return await asyncio.to_thread(_write_file_sync, path, content, encoding, overwrite, project)
 
     if upload_issuer and create_upload_ticket:
@@ -443,7 +431,7 @@ def add_file_tools(
             ttl_seconds: Annotated[int, Field(ge=30, le=3600)] = 600,
             project: str | None = None,
         ) -> dict:
-            """Create a one-time HTTPS upload URL so a remote sandbox/script can stream a binary or large file directly to a local path without base64-encoding it into tool arguments. Missing parent directories within the project are created automatically."""
+            """Create a one-time HTTPS upload URL to stream a binary/large file to a local path (auto-creates parent dirs)."""
             return await asyncio.to_thread(_create_upload_url_sync, path, overwrite, ttl_seconds, project)
 
     if upload_issuer and create_download_ticket:
