@@ -14,7 +14,14 @@ from mcp import types
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.fastmcp import FastMCP
 
-from .approval_worker import ApprovalWorkerMixin, active_call, current_session, executing_job, last_call_id_box
+from .approval_worker import (
+    ApprovalWorkerMixin,
+    _compact_call_result,
+    active_call,
+    current_session,
+    executing_job,
+    last_call_id_box,
+)
 from .control_store import Store
 from .instruction_delivery import InstructionDeliveryLedger
 from .mcp_trace import (
@@ -24,6 +31,12 @@ from .mcp_trace import (
     _write_mcp_trace,
 )
 from .permission_scope import Resolver, Scope, file_stamp, preview
+from .project_edit import (
+    make_patch_session_key,
+    reset_patch_session_key,
+    set_patch_session_key,
+    try_idempotent_replay_for_ask,
+)
 from .secret_redactor import redact_text
 from .session_concurrency import SessionConcurrencyGuard
 from .usage_metrics import measure_args_payload, measure_result_payload
@@ -417,6 +430,8 @@ class Permissions(ApprovalWorkerMixin):
         final_result = None
         call_id_box = [None]
         box_tok = last_call_id_box.set(call_id_box)
+        patch_sess_key = make_patch_session_key(cid, session)
+        patch_key_tok = set_patch_session_key(patch_sess_key)
         trace = {
             "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
             "cid": cid,
@@ -465,6 +480,32 @@ class Permissions(ApprovalWorkerMixin):
                 self._authorize_call_sync, cid, name, a, trace, session
             )
             if mode == "ask":
+                if name == "apply_patch":
+                    replay = await asyncio.to_thread(
+                        try_idempotent_replay_for_ask,
+                        scope.targets[0],
+                        a["expected_sha256"],
+                        a["edits"],
+                        patch_sess_key,
+                    )
+                    if replay is not None:
+                        await asyncio.to_thread(
+                            self._record_call_event_sync,
+                            cid,
+                            scope.project,
+                            name,
+                            "succeeded",
+                            scope.summary() + " · already_applied",
+                        )
+                        result = _compact_call_result(tool, replay)
+                        notes = await asyncio.to_thread(
+                            self.store.claim_pending_notes, sess_cid, name, sess_tok
+                        )
+                        result = self.attach_notes(result, notes, replay)
+                        trace["status"] = "succeeded"
+                        trace["result_summary"] = _summarize_trace_result(result)
+                        final_result = result
+                        return result
                 if len(json.dumps(a)) > 4 * 1024 * 1024:
                     raise ValueError("Operation is too large for the approval queue; use a transfer link.")
                 signature, diff = await asyncio.to_thread(preview, name, a, scope)
@@ -526,6 +567,7 @@ class Permissions(ApprovalWorkerMixin):
                 trace["error"] = f"{type(exc).__name__}: {exc}"
             raise
         finally:
+            reset_patch_session_key(patch_key_tok)
             last_call_id_box.reset(box_tok)
             resp_chars, resp_tok = measure_result_payload(final_result)
             total_tok = req_tok + resp_tok

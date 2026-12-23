@@ -1,6 +1,7 @@
 // Gemini Bridge 页内嵌入式控制台（装配入口 · Shadow DOM 隔离）
 // 职责：管理顶层兼容 state、子控制器与 featureRegistry 装配、轮询刷新与统一生命周期销毁。
 
+import { DIRECT_CARD_SELECTOR } from "./consent_detector.js";
 import { el, formatRemaining, isHighRiskItem } from "./renderers.js";
 import { HIJACK_GLOBAL_CSS, OVERLAY_CSS } from "./overlay/styles.js";
 import {
@@ -948,6 +949,12 @@ export function mountGeminiBridgeOverlay({
       ) {
         continue;
       }
+      if (rec.type === "attributes") {
+        if (t instanceof Element && t.closest?.(DIRECT_CARD_SELECTOR)) {
+          instantConsent = true;
+        }
+        continue;
+      }
       const addedNodes = [...rec.addedNodes];
       if (
         addedNodes.length > 0 &&
@@ -966,19 +973,19 @@ export function mountGeminiBridgeOverlay({
       for (const added of rec.addedNodes) {
         if (!(added instanceof Element)) continue;
         if (
-          added.matches?.("remy-confirmation-card-v2, remy-confirmation-card, [data-preview-consent-card]") ||
-          added.querySelector?.("remy-confirmation-card-v2, remy-confirmation-card, [data-preview-consent-card]")
+          added.matches?.(DIRECT_CARD_SELECTOR) ||
+          added.querySelector?.(DIRECT_CARD_SELECTOR)
         ) {
           instantConsent = true;
         }
       }
     }
+    if (instantConsent) {
+      webConsent.scanWebConsent();
+    }
     if (!external) return;
     if ((location.pathname || "/") !== layoutShuttle.getLastPathname()) {
       layoutShuttle.scheduleTrack(560, true);
-    }
-    if (instantConsent) {
-      webConsent.scanWebConsent();
     }
     if (fileCards.hasCachedCards() && state.dashboard?.capabilities?.fileCards === true) {
       fileCards.scanFileCardBlocks({ cacheOnly: true });
@@ -994,7 +1001,12 @@ export function mountGeminiBridgeOverlay({
       featureRegistry.emit("onDomTick", { path: location.pathname || "/" });
     }, 260);
   });
-  observer.observe(document.body, { childList: true, subtree: true });
+  observer.observe(document.body, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["disabled", "aria-disabled", "hidden"],
+  });
 
   countdownTimer = setInterval(() => {
     for (const node of topShadow.querySelectorAll("[data-countdown-for]")) {
@@ -1014,6 +1026,9 @@ export function mountGeminiBridgeOverlay({
       const delay = busy ? 850 : hasBgCalls ? 1800 : 3000;
       liveTimer = setTimeout(async () => {
         if (destroyed) return;
+        if (!document.hidden && webConsent.hasUnhandledDirectCard()) {
+          webConsent.scanWebConsent();
+        }
         if (!document.hidden && !state.loading && state.decidingIds.size === 0 && state.policySaveState !== "saving") {
           await refreshAll(false, true);
         }

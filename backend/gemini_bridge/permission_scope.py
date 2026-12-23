@@ -10,7 +10,15 @@ from pathlib import Path
 
 from .antigravity_sessions import antigravity_db_path
 from .files import validate_write_no_redactions
-from .project_edit import Edit, make_edit, read_text, unified, validate_syntax_memory
+from .project_edit import (
+    Edit,
+    classify_stale_patch,
+    format_recent_stale_error,
+    make_edit,
+    read_text,
+    unified,
+    validate_syntax_memory,
+)
 from .project_registry import git
 
 PROJECT_TOOLS = {
@@ -113,7 +121,14 @@ def preview(action, args, scope):
     if action == "apply_patch":
         sha, before = read_text(paths[0])
         if sha != args["expected_sha256"]:
-            raise ValueError("Stale sha256; read the file again.")
+            status, _, age_s = classify_stale_patch(
+                paths[0], args["expected_sha256"], sha, args["edits"]
+            )
+            if status == "recent_different_edits":
+                raise ValueError(
+                    format_recent_stale_error(args["expected_sha256"], sha, age_s)
+                )
+            raise ValueError(f"Stale sha256. Current sha256={sha}; re-read before editing.")
         after = make_edit(before, [Edit(**e) for e in args["edits"]], target_path=paths[0])
         if bool(args.get("check_syntax")):
             validate_syntax_memory(paths[0], after)

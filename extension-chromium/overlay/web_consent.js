@@ -1,4 +1,4 @@
-import { scanGeminiConsentCards } from "../consent_detector.js";
+import { DIRECT_CARD_SELECTOR, scanGeminiConsentCards } from "../consent_detector.js";
 import { isBridgeConsentCard, isHomeUrlPath, pickAutoWebConsentButton } from "./dom_helpers.js";
 
 const TURN_MAP_STORAGE_KEY = "gb_consent_turn_map_v1";
@@ -42,6 +42,10 @@ export function createWebConsentController(ctx) {
   const autoConsentVerifyTimers = new Set();
   const loggedAutoBlockedKeys = new Set();
   const loggedCooldownKeys = new Set();
+  let lastScanRawCount = 0;
+  let lastScanSkippedBySource = 0;
+  let lastScanSkippedByHandledEl = 0;
+  let lastScanSkippedByCooldown = 0;
 
   function getTurn(path, now = Date.now()) {
     const norm = String(path || "/");
@@ -121,6 +125,10 @@ export function createWebConsentController(ctx) {
       }
     }
     const cards = scanGeminiConsentCards(doc, topHost).filter((c) => !bottomHost?.contains?.(c.cardEl));
+    lastScanRawCount = cards.length;
+    lastScanSkippedBySource = 0;
+    lastScanSkippedByHandledEl = 0;
+    lastScanSkippedByCooldown = 0;
 
     // 仅处理属于当前已配置 Bridge 连接的网页确认卡；其他云端应用（如日历、邮件）保留原生网页确认，绝不自动放行或隐藏
     const allowedConsentSources = [ctx.effectiveConnectorName?.() || ""];
@@ -149,9 +157,15 @@ export function createWebConsentController(ctx) {
     const prevCount = prevCards.length;
     let minCooldownWaitMs = null;
     for (const card of cards) {
-      if (!isBridgeConsentCard(card, allowedConsentSources)) continue;
+      if (!isBridgeConsentCard(card, allowedConsentSources)) {
+        lastScanSkippedBySource++;
+        continue;
+      }
       const hostEl = card.hideEl || card.cardEl;
-      if (state.handledCardEls.has(card.cardEl) || (hostEl && state.handledCardEls.has(hostEl))) continue;
+      if (state.handledCardEls.has(card.cardEl) || (hostEl && state.handledCardEls.has(hostEl))) {
+        lastScanSkippedByHandledEl++;
+        continue;
+      }
       const lastHandledAt = state.handledFingerprints.get(card.fingerprint) ?? 0;
       const elapsedSinceHandled = now - lastHandledAt;
       const recentlyHandled = elapsedSinceHandled < COOLDOWN_MS;
@@ -202,6 +216,7 @@ export function createWebConsentController(ctx) {
           continue;
         }
       } else if (canAutoApprove && recentlyHandled) {
+        lastScanSkippedByCooldown++;
         const waitMs = Math.max(30, COOLDOWN_MS - elapsedSinceHandled + 25);
         minCooldownWaitMs = minCooldownWaitMs === null ? waitMs : Math.min(minCooldownWaitMs, waitMs);
         const cooldownKey = `${card.fingerprint}|${lastHandledAt}`;
@@ -252,6 +267,20 @@ export function createWebConsentController(ctx) {
     }
   }
 
+  function hasUnhandledDirectCard() {
+    const nodes = doc.querySelectorAll?.(DIRECT_CARD_SELECTOR) || [];
+    for (const el of nodes) {
+      if (!el) continue;
+      if (topHost?.contains?.(el) || bottomHost?.contains?.(el)) continue;
+      if (state.handledCardEls.has(el)) continue;
+      const btns = el.querySelectorAll?.(
+        'button:not([disabled]):not([aria-disabled="true"]), [role="button"]:not([aria-disabled="true"])'
+      );
+      if ((btns?.length ?? 0) >= 2) return true;
+    }
+    return false;
+  }
+
   function getConsentDiag(now = Date.now()) {
     const curPathSnap = globalThis.location?.pathname || "/";
     return {
@@ -266,6 +295,10 @@ export function createWebConsentController(ctx) {
       ),
       detectedConsentCount: state.detectedConsentCards.length,
       hijackedDomCount: doc.querySelectorAll?.("[data-gb-hijacked]")?.length ?? 0,
+      lastScanRawCount,
+      lastScanSkippedBySource,
+      lastScanSkippedByHandledEl,
+      lastScanSkippedByCooldown,
     };
   }
 
@@ -278,6 +311,7 @@ export function createWebConsentController(ctx) {
 
   return {
     consentCardButtonsChanged,
+    hasUnhandledDirectCard,
     scanWebConsent,
     recordTurn,
     getConsentDiag,

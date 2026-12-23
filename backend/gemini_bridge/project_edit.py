@@ -1,5 +1,6 @@
 import asyncio
 import bisect
+import contextvars
 import difflib
 import hashlib
 import json
@@ -8,7 +9,10 @@ import re
 import stat
 import tempfile
 import threading
+import time
 import warnings
+from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
 
@@ -38,6 +42,186 @@ _HINT_MAX_NEEDLE_CHARS = 8192
 _HINT_MAX_NEEDLE_LINES = 80
 _HINT_MAX_CANDIDATES = 800
 _HINT_MIN_RATIO = 0.55
+
+_RECENT_PATCH_TTL_SEC = 600.0
+_RECENT_PATCH_MAX_ENTRIES = 500
+_recent_patches_lock = threading.Lock()
+_patch_session_key_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "bridge_patch_session_key", default=None
+)
+
+
+@dataclass(frozen=True)
+class _RecentPatchRecord:
+    after_sha256: str
+    edits_digest: str
+    recorded_at: float
+
+
+_recent_patches: OrderedDict[tuple[str, str, str], _RecentPatchRecord] = OrderedDict()
+
+
+def make_patch_session_key(cid: str | None, session: dict | None) -> str:
+    if not cid:
+        return "_direct"
+    tok = session.get("token") if isinstance(session, dict) else None
+    if tok:
+        return f"{cid}:{tok}"
+    return f"{cid}:_noticket"
+
+
+def set_patch_session_key(key: str | None):
+    return _patch_session_key_var.set(key)
+
+
+def reset_patch_session_key(token) -> None:
+    _patch_session_key_var.reset(token)
+
+
+def current_patch_session_key() -> str:
+    explicit = _patch_session_key_var.get()
+    if explicit:
+        return explicit
+    try:
+        from .approval_worker import active_call, current_session
+
+        call_info = active_call.get(None)
+        if call_info and isinstance(call_info, tuple) and call_info[0]:
+            return make_patch_session_key(call_info[0], current_session.get(None))
+    except Exception:
+        pass
+    return "_direct"
+
+
+def _canonical_patch_path(path: Path | str) -> str:
+    return os.path.normcase(str(Path(path).resolve()))
+
+
+def compute_edits_digest(edits) -> str:
+    normalized = []
+    for edit in edits:
+        if isinstance(edit, dict):
+            start_line = edit.get("start_line")
+            old_text = edit.get("old_text", "")
+            new_text = edit.get("new_text", "")
+        else:
+            start_line = edit.start_line
+            old_text = edit.old_text
+            new_text = edit.new_text
+        normalized.append(
+            (
+                int(start_line) if start_line else 0,
+                old_text.replace("\r\n", "\n"),
+                new_text.replace("\r\n", "\n"),
+            )
+        )
+    normalized.sort()
+    payload = json.dumps(normalized, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _prune_recent_patches_locked(now: float) -> None:
+    expired = [k for k, rec in _recent_patches.items() if now - rec.recorded_at > _RECENT_PATCH_TTL_SEC]
+    for k in expired:
+        _recent_patches.pop(k, None)
+    while len(_recent_patches) > _RECENT_PATCH_MAX_ENTRIES:
+        _recent_patches.popitem(last=False)
+
+
+def _record_recent_patch(
+    path: Path | str,
+    before_sha256: str,
+    after_sha256: str,
+    edits,
+    session_key: str,
+) -> None:
+    now = time.monotonic()
+    key = (_canonical_patch_path(path), before_sha256, session_key)
+    record = _RecentPatchRecord(
+        after_sha256=after_sha256,
+        edits_digest=compute_edits_digest(edits),
+        recorded_at=now,
+    )
+    with _recent_patches_lock:
+        _recent_patches[key] = record
+        _recent_patches.move_to_end(key)
+        _prune_recent_patches_locked(now)
+
+
+def classify_stale_patch(
+    path: Path | str,
+    expected_sha256: str,
+    current_sha256: str,
+    edits,
+    session_key: str | None = None,
+) -> tuple[str, _RecentPatchRecord | None, int]:
+    eff_key = session_key if session_key is not None else current_patch_session_key()
+    key = (_canonical_patch_path(path), expected_sha256, eff_key)
+    now = time.monotonic()
+    with _recent_patches_lock:
+        rec = _recent_patches.get(key)
+        if rec is None:
+            return "unrelated", None, 0
+        age = now - rec.recorded_at
+        if age > _RECENT_PATCH_TTL_SEC:
+            _recent_patches.pop(key, None)
+            return "unrelated", None, 0
+    if current_sha256 != rec.after_sha256:
+        return "unrelated", None, 0
+    age_s = max(0, int(age))
+    if compute_edits_digest(edits) == rec.edits_digest:
+        return "exact_replay", rec, age_s
+    return "recent_different_edits", rec, age_s
+
+
+def format_recent_stale_error(expected_sha256: str, current_sha256: str, age_s: int) -> str:
+    return (
+        f"Stale sha256: this file was already patched {age_s}s ago in this session "
+        f"({expected_sha256[:8]}->{current_sha256[:8]}). Current sha256={current_sha256}. "
+        "If you are retrying after a confirmation card, the prior patch is already on disk—do NOT re-read or resend. "
+        "Only call read_lines if you need a genuinely new edit."
+    )
+
+
+def _build_already_applied_result(path: Path | str, expected_sha256: str, current_sha256: str) -> dict:
+    return {
+        "path": str(path),
+        "before_sha256": expected_sha256,
+        "after_sha256": current_sha256,
+        "changed": False,
+        "written": False,
+        "already_applied": True,
+        "syntax_check": "skipped",
+        "diff": "",
+        "diff_truncated": False,
+        "message": "Identical patch was already applied in this session; file is up to date. Do not re-read or retry.",
+    }
+
+
+def try_idempotent_replay_for_ask(
+    path: Path | str,
+    expected_sha256: str,
+    edits,
+    session_key: str | None = None,
+) -> dict | None:
+    p = Path(path)
+    try:
+        current_sha, _ = read_text(p)
+    except (OSError, ValueError, UnicodeError):
+        return None
+    if current_sha == expected_sha256:
+        return None
+    status, _, _ = classify_stale_patch(
+        p, expected_sha256, current_sha, edits, session_key=session_key
+    )
+    if status == "exact_replay":
+        return _build_already_applied_result(p, expected_sha256, current_sha)
+    return None
+
+
+def _clear_recent_patches_for_test() -> None:
+    with _recent_patches_lock:
+        _recent_patches.clear()
 
 
 def read_text(path):
@@ -411,10 +595,18 @@ def validate_syntax_memory(path: Path | str, text: str) -> str:
     return "skipped"
 
 
-def patch_at(path, name, expected, edits, dry_run, *, undo_ctx=None, check_syntax: bool = False):
+def patch_at(path, name, expected, edits, dry_run, *, undo_ctx=None, check_syntax: bool = False, session_key: str | None = None):
+    eff_session_key = session_key if session_key is not None else current_patch_session_key()
     with _writers, pin_parents(path):
         sha, before = read_text(path)
         if sha != expected:
+            status, _, age_s = classify_stale_patch(
+                path, expected, sha, edits, session_key=eff_session_key
+            )
+            if status == "exact_replay":
+                return _build_already_applied_result(path, expected, sha)
+            if status == "recent_different_edits":
+                raise ValueError(format_recent_stale_error(expected, sha, age_s))
             raise ValueError(f"Stale sha256. Current sha256={sha}; re-read before editing.")
         after = make_edit(before, edits, target_path=path)
         syntax_status = validate_syntax_memory(path, after) if check_syntax else "disabled"
@@ -422,6 +614,7 @@ def patch_at(path, name, expected, edits, dry_run, *, undo_ctx=None, check_synta
         if len(data) > MAX_FILE:
             raise ValueError("Result would exceed the 8 MiB project text limit.")
         diff = unified(before, after, name)
+        after_sha = hashlib.sha256(data).hexdigest()
         changed = before != after
         if changed and not dry_run:
             _, mode = prepare_write_target(path, overwrite=True)
@@ -443,7 +636,8 @@ def patch_at(path, name, expected, edits, dry_run, *, undo_ctx=None, check_synta
                 commit_temp_file(tmp, path, exists=True, overwrite=True)
             finally:
                 Path(tmp).unlink(missing_ok=True)
-    return {"path": str(path), "before_sha256": sha, "after_sha256": hashlib.sha256(data).hexdigest(),
+            _record_recent_patch(path, sha, after_sha, edits, eff_session_key)
+    return {"path": str(path), "before_sha256": sha, "after_sha256": after_sha,
             "changed": changed, "written": changed and not dry_run, "syntax_check": syntax_status,
             "diff": diff[:RESPONSE_LIMIT], "diff_truncated": len(diff) > RESPONSE_LIMIT}
 
@@ -565,5 +759,5 @@ def add_edit_tools(mcp, projects, *, state_dir=None):
                           edits: Annotated[list[Edit], Field(min_length=1, max_length=24)],
                           dry_run: bool = False, check_syntax: bool = False,
                           project: str | None = None, worktree: str | None = None) -> dict:
-        """Replace exact old_text with new_text in an existing file (rejects stale hashes/ambiguity). start_line disambiguates; dry_run previews diff; check_syntax=true validates .py/.json."""
+        """Replace exact old_text with new_text in an existing file (rejects stale hashes/ambiguity). start_line disambiguates; dry_run previews diff; check_syntax=true validates .py/.json. Exact same-session replays return already_applied=true."""
         return await asyncio.to_thread(_apply_patch_sync, path, expected_sha256, edits, dry_run, check_syntax, project, worktree)

@@ -50,6 +50,7 @@ SERVER_INSTRUCTIONS = (
     "(`__outline__` or symbol name) before full reads. Check `bytes` via `list_directory` before reading data/log files. "
     "For files >160 KiB, NEVER bulk-read via repeated `read_file`; slice with a short Python script via `run_command`. "
     "Use `apply_patch` for targeted edits, `write_file` to create/replace, `git_read`/`git_exec` for Git, and `run_command`/`run_task` for commands. "
+    "After a confirmation prompt or same-session Stale sha256 on `apply_patch`, check if the prior edit already landed instead of re-reading or resending. "
     "`run_command` enforces a 12,000-char limit, PowerShell on Windows, and async polling (see its docstring).\n"
     "HANDOFF & SESSIONS: When `file_access_scope` reports `active_handoffs: 0`, do NOT call `project_handoff(list/read)`; "
     "read/save/close handoffs only when continuing or finishing a cross-chat task. "

@@ -67,7 +67,7 @@ const FORBIDDEN_HIDE_TAGS = new Set([
   "CHAT-WINDOW",
 ]);
 
-const DIRECT_CARD_SELECTOR =
+export const DIRECT_CARD_SELECTOR =
   "remy-confirmation-card-v2, remy-confirmation-card, [data-preview-consent-card]";
 
 function normalizeLabel(text) {
